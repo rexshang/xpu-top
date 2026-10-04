@@ -919,9 +919,12 @@ def gpu_panel(gpu: GpuSample, hist: History, width: int, style: Style) -> list[s
     vfrac = None
     if gpu.vram_used_bytes is not None and gpu.vram_total_bytes:
         vfrac = gpu.vram_used_bytes / gpu.vram_total_bytes
-    suffix = {"fdinfo-visible": "Σ visible clients, unprivileged — may be low",
-              "xpu-smi": "total from xpu-smi",
-              "unavailable": "total unavailable"}[gpu.vram_source]
+    if gpu.vram_source != "fdinfo-visible":
+        suffix = "no DRM client accounting visible"
+    elif gpu.vram_total_bytes is None:
+        suffix = "total unavailable"
+    else:
+        suffix = "Σ visible clients, unprivileged — may be low"
     lines.append(f"vram   {bar(vfrac or 0.0, 24, style)} "
                  f"{_fmt(None if gpu.vram_used_bytes is None else gpu.vram_used_bytes / 2**30, 1)}"
                  f"/{_fmt(None if gpu.vram_total_bytes is None else gpu.vram_total_bytes / 2**30, 1)}"
@@ -1022,3 +1025,199 @@ def to_csv(snap: Snapshot) -> str:
             gpu.vram_used_bytes, gpu.vram_total_bytes, gpu.vram_source, gpu.fan_rpm,
             "|".join(gpu.throttle_reasons) or "none")))
     return "\n".join(rows)
+
+
+# ------------------------------------------------------------------ sampling
+
+
+class Sampler:
+    def __init__(self, sysfs: SysfsSource, fdinfo: FdinfoSource, pmu: dict,
+                 vram_total: dict, interval: float = 1.0,
+                 cards: dict | None = None) -> None:
+        self.sysfs = sysfs
+        self.fdinfo = fdinfo
+        self.pmu = pmu
+        self.vram_total = vram_total
+        self.interval = interval
+        self.cards = cards or {i: f"0000:{i:02d}:00.0" for i in self.sysfs.indices()}
+        self.watcher = ThresholdWatcher()
+        self.history = History()
+        self._meters: dict[int, CardMeters] = {}
+        self._clients: tuple[ClientState, ...] = ()
+        self.ticks = 0
+
+    def tick(self) -> Snapshot:
+        t = time.monotonic()
+        self.ticks += 1
+        degraded: list[str] = []
+        pdev_cards = {bdf: f"GPU{i}" for i, bdf in self.cards.items()}
+
+        scan = self.fdinfo.scan(t, pdev_cards, self._clients)
+        self._clients = scan.clients
+
+        gpus = []
+        for index, bdf in sorted(self.cards.items()):
+            meters = self._meters.setdefault(index, CardMeters())
+            gpu = self.sysfs.sample(index, meters, t)
+            pmu = self.pmu.get(index)
+            engine_pct: dict[str, float | None] = {}
+            util, util_source = None, "none"
+            if gpu.online:
+                if pmu is not None and pmu.available:
+                    engine_pct, _ = pmu.sample(t)
+                    known = [v for v in engine_pct.values() if v is not None]
+                    util = max(known) if known else None
+                    util_source = "pmu" if util is not None else "none"
+                if util is None:
+                    util = c6_util_pct(gpu.c6_idle_pct)
+                    util_source = "c6" if util is not None else "none"
+                if pmu is not None and not pmu.available and pmu.reason != "ok":
+                    degraded.append(pmu.reason)
+                used = scan.vram_by_card.get(f"GPU{index}")
+                total = self.vram_total.get(index)
+                if used is None:
+                    used = sum(p.vram_bytes for p in scan.procs if p.card == f"GPU{index}")
+                # the used figure always comes from fdinfo clients; xpu-smi only
+                # supplies the static total
+                vram_source = "fdinfo-visible"
+                if total is None:
+                    degraded.append("vram-total(unavailable)")
+                gpu = replace(gpu, util_pct=util, util_source=util_source,
+                              engine_pct={k: v for k, v in engine_pct.items() if v is not None},
+                              vram_used_bytes=used, vram_total_bytes=total,
+                              vram_source=vram_source)
+            gpus.append(gpu)
+
+        snap = Snapshot(taken_at=t,
+                        wall=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        gpus=tuple(gpus), procs=scan.procs, degraded=tuple(dict.fromkeys(degraded)))
+        self.history.push(snap)
+        for event in self.watcher.evaluate(snap):
+            logger.info("threshold %s %s %s=%.1f limit=%.1f", event.card, event.sensor,
+                        event.level, event.value, event.limit)
+            self.last_events = getattr(self, "last_events", []) + [event]
+        return snap
+
+
+def resolve_vram_totals(indices, runner=subprocess.run) -> dict:
+    """One xpu-smi call at startup for VRAM totals; {} when unavailable."""
+    try:
+        proc = runner(["xpu-smi"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    totals = {}
+    for index, line in enumerate(proc.stdout.splitlines()):
+        m = re.search(r"/\s*(\d+)MiB\b", line)
+        if m:
+            totals[index] = int(m.group(1)) * 2**20
+    return {i: totals[i] for i in indices if i in totals}
+
+
+class WatchRenderer:
+    """Streaming mode: safe in pipes, small panes and CI logs."""
+
+    def __init__(self, sampler: Sampler, style: Style, log: EventLog, out=None,
+                 interval: float | None = None, max_blocks: int | None = None) -> None:
+        self.sampler = sampler
+        self.style = style
+        self.log = log
+        self.out = out or sys.stdout
+        self.interval = interval or sampler.interval
+        self.max_blocks = max_blocks
+        self.blocks = 0
+
+    def run(self) -> int:
+        self.sampler.tick()   # establish the delta baseline before the first block
+        while self.max_blocks is None or self.blocks < self.max_blocks:
+            snap = self.sampler.tick()
+            width = shutil.get_terminal_size((100, 24)).columns
+            self.out.write("\x1b[2J\x1b[H" if self.out.isatty() else "")
+            self.out.write(render_once(snap, self.sampler.history, None, width, self.style))
+            self.out.write("\n\n")
+            self.out.flush()
+            self.blocks += 1
+            if self.max_blocks is None:
+                time.sleep(self.interval)
+        return exit_code_for(self.sampler.tick(), [])
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="xpu-top", description="htop-like live monitor for Intel Arc GPUs")
+    p.add_argument("--watch", action="store_true", help="streaming mode instead of the TUI")
+    p.add_argument("--once", action="store_true", help="one snapshot, then exit")
+    p.add_argument("--json", action="store_true", help="machine-readable snapshot on stdout")
+    p.add_argument("--csv", action="store_true", help="one CSV row per GPU")
+    p.add_argument("--interval", type=float, default=1.0, help="seconds between samples (0.2-10)")
+    p.add_argument("--no-color", action="store_true")
+    p.add_argument("--ascii", action="store_true", help="ASCII glyphs only, no colour")
+    p.add_argument("--all-procs", action="store_true", help="re-exec via sudo -n to see all processes")
+    p.add_argument("--selftest", action="store_true", help="measure own cost and non-perturbation")
+    p.add_argument("--install", action="store_true", help="symlink into ~/.local/bin and exit")
+    p.add_argument("--log", default=None, help="event log path")
+    p.add_argument("--history", type=int, default=600)
+    p.add_argument("--sort", default="power", choices=("power", "util", "temp", "share"))
+    p.add_argument("--sysfs-root", default="/sys/class/drm", help=argparse.SUPPRESS)
+    p.add_argument("--proc-root", default="/proc", help=argparse.SUPPRESS)
+    p.add_argument("--pmu-root", default="/sys/bus/event_source/devices", help=argparse.SUPPRESS)
+    p.add_argument("--version", action="version", version=f"xpu-top {__version__}")
+    return p.parse_args(argv)
+
+
+def build_sampler_from_args(args: argparse.Namespace) -> Sampler:
+    sysfs = SysfsSource(root=Path(args.sysfs_root))
+    indices = sysfs.indices()
+    cards = {}
+    pmu = {}
+    for index in indices:
+        bdf = sysfs._bdf(index)
+        cards[index] = bdf
+        if bdf:
+            try:
+                pmu[index] = PmuSource(bdf, root=Path(args.pmu_root))
+            except Exception:      # never let the PMU break the sampler
+                pmu[index] = None
+    totals = resolve_vram_totals(indices)
+    return Sampler(sysfs=sysfs, fdinfo=FdinfoSource(proc_root=Path(args.proc_root)),
+                   pmu={k: v for k, v in pmu.items() if v is not None},
+                   vram_total=totals, interval=args.interval, cards=cards)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if args.install:
+        return install_symlink()
+    if not 0.2 <= args.interval <= 10.0:
+        print("--interval must be between 0.2 and 10 seconds", file=sys.stderr)
+        return 1
+
+    sampler = build_sampler_from_args(args)
+    if not sampler.cards:
+        print("no Intel GPU found (no card* with hwmon under "
+              f"{args.sysfs_root})", file=sys.stderr)
+        return 1
+
+    style = Style(color=not args.no_color and sys.stdout.isatty(),
+                  ascii_only=args.ascii)
+    log_path = Path(args.log) if args.log else \
+        Path.home() / ".local/state/xpu-top/events.log"
+    log = EventLog(log_path)
+
+    if args.json or args.csv or args.once:
+        snap = sampler.tick()
+        if args.json:
+            print(to_json(snap))
+        elif args.csv:
+            print(to_csv(snap))
+        else:
+            print(render_once(snap, sampler.history, None, 100, Style(False, True)))
+        log.write(sampler.last_events if hasattr(sampler, "last_events") else [])
+        return exit_code_for(snap, sampler.last_events if hasattr(sampler, "last_events") else [])
+
+    tty_ok = sys.stdout.isatty() and os.environ.get("TERM", "") not in ("", "dumb")
+    want_tui = not args.watch and tty_ok and not args.ascii
+    if args.watch or not tty_ok or args.ascii or not want_tui:
+        return WatchRenderer(sampler, style, log).run()
+    return TuiRenderer(sampler, style, args.interval).run()  # Task 8

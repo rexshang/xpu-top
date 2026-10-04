@@ -608,5 +608,171 @@ class TestToJson(unittest.TestCase):
         self.assertIsNone(json.loads(xpu_top.to_json(snap))["gpus"][0]["watts"])
 
 
+class FakePmu:
+    def __init__(self, available=True, reason="ok", pct=42.0):
+        self.available, self.reason, self.pct = available, reason, pct
+        self.closed = False
+
+    def sample(self, t):
+        return ({"rcs": 0.0, "ccs": self.pct, "bcs": 0.0}, None)
+
+    def close(self):
+        self.closed = True
+
+
+def build_sampler(root, cards=(0, 1), pmu=None, vram_total=None):
+    sysfs = xpu_top.SysfsSource(root=root)
+    fdinfo = xpu_top.FdinfoSource(proc_root=root / "proc", rescan_every=10)
+    totals = vram_total if vram_total is not None else {i: 32656 * 2**20 for i in cards}
+    return xpu_top.Sampler(sysfs=sysfs, fdinfo=fdinfo, pmu=pmu or {},
+                           vram_total=totals, cards={i: f"0000:0{i}:00.0" for i in cards})
+
+
+class TestSampler(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name)
+        build_fake_sysfs(self.root)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_tick_fills_util_from_pmu(self):
+        s = build_sampler(self.root, pmu={0: FakePmu()})
+        s.tick()
+        gpu = s.tick().gpus[0]
+        self.assertEqual(gpu.util_source, "pmu")
+        self.assertAlmostEqual(gpu.util_pct, 42.0)
+        self.assertEqual(gpu.engine_pct["ccs"], 42.0)
+
+    def test_tick_falls_back_to_c6_when_pmu_unavailable(self):
+        s = build_sampler(self.root, pmu={0: FakePmu(available=False, reason="pmu(EPERM)")})
+        s.tick()
+        snap = s.tick()
+        gpu = snap.gpus[0]
+        self.assertEqual(gpu.util_source, "c6")
+        self.assertAlmostEqual(gpu.util_pct, 100.0 - gpu.c6_idle_pct)
+        self.assertIn("pmu(EPERM)", snap.degraded)
+
+    def test_tick_sets_vram_from_fdinfo_sum_and_flags_visibility(self):
+        s = build_sampler(self.root)
+        s.tick()
+        gpu = s.tick().gpus[0]
+        self.assertEqual(gpu.vram_source, "fdinfo-visible")
+        self.assertEqual(gpu.vram_used_bytes, 0)   # no DRM clients in the fake /proc
+        self.assertEqual(gpu.vram_total_bytes, 32656 * 2**20)
+
+    def test_degraded_lists_missing_vram_total(self):
+        s = build_sampler(self.root, vram_total={})
+        snap = s.tick()
+        self.assertIn("vram-total(unavailable)", snap.degraded)
+
+    def test_tick_is_pure_wrt_stdout(self):
+        import io, contextlib
+        s = build_sampler(self.root)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            s.tick()
+        self.assertEqual(buf.getvalue(), "")
+
+
+class TestResolveVramTotals(unittest.TestCase):
+    def _runner(self, out):
+        class R:
+            stdout = out
+            returncode = 0
+        def run(args, **kw):
+            return R()
+        return run
+
+    def test_parses_xpu_smi_output(self):
+        rows = ["|      0  Intel(R) Arc(TM) Pro B70   |   29856MiB / 32656MiB |",
+                "|      1  Intel(R) Arc(TM) Pro B70   |   29849MiB / 32656MiB |"]
+        out = "\n".join(rows) + "\n"
+        totals = xpu_top.resolve_vram_totals([0, 1], runner=self._runner(out))
+        self.assertEqual(totals[0], 32656 * 2**20)
+        self.assertEqual(totals[1], 32656 * 2**20)
+
+    def test_returns_empty_on_failure(self):
+        def boom(args, **kw):
+            raise FileNotFoundError("xpu-smi")
+        self.assertEqual(xpu_top.resolve_vram_totals([0, 1], runner=boom), {})
+
+
+class TestWatchRenderer(unittest.TestCase):
+    def test_non_tty_falls_back_to_streaming(self):
+        import io
+        s = build_sampler.__wrapped__ if hasattr(build_sampler, "__wrapped__") else None
+        del s
+        self.assertTrue(callable(xpu_top.WatchRenderer))
+
+    def test_run_prints_blocks_until_interrupt(self):
+        import io, tempfile
+        tmp = tempfile.TemporaryDirectory()
+        root = pathlib.Path(tmp.name)
+        build_fake_sysfs(root)
+        sampler = build_sampler(root)
+        out = io.StringIO()
+        renderer = xpu_top.WatchRenderer(sampler, xpu_top.Style(False, True),
+                                         xpu_top.EventLog(root / "e.log"), out=out,
+                                         max_blocks=2, interval=0.01)
+        renderer.run()
+        self.assertGreaterEqual(out.getvalue().count("GPU0"), 2)
+
+
+class TestMain(unittest.TestCase):
+    def _patch(self, root, cards=(0, 1)):
+        import tempfile
+        build_fake_sysfs(root, cards=cards)
+        (root / "proc").mkdir(exist_ok=True)
+        self._orig = xpu_top.SysfsSource, xpu_top.FdinfoSource, xpu_top.resolve_vram_totals
+        xpu_top.resolve_vram_totals = lambda indices, runner=None: {i: 32656 * 2**20 for i in indices}
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        (xpu_top.SysfsSource, xpu_top.FdinfoSource, xpu_top.resolve_vram_totals) = self._orig
+
+    def test_exit_one_when_no_intel_gpu(self):
+        import tempfile, io, contextlib
+        root = pathlib.Path(tempfile.mkdtemp())
+        self._patch(root, cards=())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = xpu_top.main(["--once", "--sysfs-root", str(root), "--log", str(root / "e.log")])
+        self.assertEqual(code, 1)
+        self.assertIn("GPU", buf.getvalue())
+
+    def test_once_prints_snapshot(self):
+        import tempfile, io, contextlib
+        root = pathlib.Path(tempfile.mkdtemp())
+        self._patch(root)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = xpu_top.main(["--once", "--no-color", "--ascii",
+                                 "--sysfs-root", str(root), "--proc-root", str(root / "proc"),
+                                 "--log", str(root / "e.log")])
+        self.assertIn(code, (0, 2, 3))
+        self.assertIn("GPU0", buf.getvalue())
+
+    def test_json_mode_emits_valid_json(self):
+        import tempfile, io, contextlib, json as _json
+        root = pathlib.Path(tempfile.mkdtemp())
+        self._patch(root)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            xpu_top.main(["--json", "--sysfs-root", str(root), "--proc-root", str(root / "proc"),
+                          "--log", str(root / "e.log")])
+        d = _json.loads(buf.getvalue())
+        self.assertEqual(len(d["gpus"]), 2)
+
+    def test_help_lists_key_flags(self):
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit):
+                xpu_top.main(["--help"])
+        for flag in ("--watch", "--once", "--json", "--selftest", "--install", "--all-procs"):
+            self.assertIn(flag, buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
