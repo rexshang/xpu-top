@@ -468,5 +468,145 @@ class TestEventLog(unittest.TestCase):
         self.assertEqual(len([r for r in cap.records if "event log" in r.getMessage()]), 1)
 
 
+def sample_gpu(index=0, watts=38.4, util=7.0, util_source="pmu", online=True,
+               error=None, vram_used=30_000_000_000, vram_total=32_656_000_000,
+               vram_source="fdinfo-visible", temps=None):
+    if temps is None:
+        temps = (xpu_top.Temp("pkg", 43.0, 100.0, 125.0, 60.0),
+                 xpu_top.Temp("vram", 44.0, 105.0, 120.0, None),
+                 xpu_top.Temp("mctrl", 33.0, 100.0, 125.0, None),
+                 xpu_top.Temp("pcie", 44.0, 100.0, 125.0, None))
+    return xpu_top.GpuSample(
+        index=index, name="Intel Arc Pro B70", bdf="0000:05:00.0", tile=0,
+        watts=watts, pl1_watts=230.0, pl2_watts=460.0, util_pct=util,
+        util_source=util_source, engine_pct={"rcs": 0.0, "ccs": util or 0.0, "bcs": 0.0},
+        temps=temps, clocks=xpu_top.Clocks(2800, 2800, 400, 2800, 400, 2800),
+        throttle_reasons=(), fan_rpm=673, vram_used_bytes=vram_used,
+        vram_total_bytes=vram_total, vram_source=vram_source, c6_idle_pct=93.0,
+        online=online, error=error)
+
+
+def render(**kw):
+    snap = xpu_top.Snapshot(1.0, "2026-10-04T00:00:00+00:00", (sample_gpu(**kw),), (), ())
+    style = xpu_top.Style(color=False, ascii_only=True)
+    return xpu_top.render_once(snap, xpu_top.History(), None, 100, style)
+
+
+class TestLayoutFor(unittest.TestCase):
+    def test_width_boundaries(self):
+        self.assertEqual(xpu_top.layout_for(120), "wide")
+        self.assertEqual(xpu_top.layout_for(100), "wide")
+        self.assertEqual(xpu_top.layout_for(99), "medium")
+        self.assertEqual(xpu_top.layout_for(80), "medium")
+        self.assertEqual(xpu_top.layout_for(79), "narrow")
+        self.assertEqual(xpu_top.layout_for(40), "narrow")
+
+
+class TestBar(unittest.TestCase):
+    def setUp(self):
+        self.s = xpu_top.Style(color=False, ascii_only=True)
+
+    def test_no_color_bar_is_plain(self):
+        out = xpu_top.bar(0.5, 10, self.s)
+        self.assertNotIn("\x1b", out)
+        self.assertEqual(len(out), 10)
+
+    def test_fraction_clamped(self):
+        self.assertEqual(xpu_top.bar(1.9, 8, self.s), xpu_top.bar(1.0, 8, self.s))
+        self.assertEqual(xpu_top.bar(-0.5, 8, self.s), xpu_top.bar(0.0, 8, self.s))
+
+
+class TestSparkline(unittest.TestCase):
+    def test_flat_series_renders_flat(self):
+        s = xpu_top.Style(color=False, ascii_only=True)
+        self.assertTrue(set(xpu_top.sparkline([5, 5, 5, 5], 4, s)) <= set(".:-=+*#"))
+
+    def test_ascii_only_has_no_block_glyphs(self):
+        s = xpu_top.Style(color=False, ascii_only=True)
+        self.assertTrue(set(xpu_top.sparkline([1, 5, 9], 3, s)) <= set(".:-=+*#"))
+
+
+class TestRenderOnce(unittest.TestCase):
+    def test_renders_dashes_before_first_delta(self):
+        out = render(watts=None, util=None, vram_used=None)
+        self.assertIn("\u2014", out)
+        self.assertNotIn("0.0 W", out)
+        self.assertNotIn(" 0.0%", out)
+
+    def test_panel_contains_provenance_tags(self):
+        self.assertIn("[util: pmu]", render(util_source="pmu"))
+        self.assertIn("[util: c6-derived]", render(util_source="c6"))
+
+    def test_offline_card_renders_offline_with_errno(self):
+        self.assertIn("GPU0 OFFLINE:ENOENT", render(online=False, error="ENOENT"))
+
+    def test_narrow_width_omits_vram_channel_row(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        style = xpu_top.Style(color=False, ascii_only=True)
+        out = xpu_top.render_once(snap, xpu_top.History(), None, 70, style)
+        self.assertNotIn("VRAM CH", out)
+        self.assertIn("GPU0", out)
+
+    def test_vram_provenance_suffix_present(self):
+        self.assertIn("\u03a3 visible clients", render())
+
+    def test_sticky_banner_lines_are_included(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ("pmu(EPERM)",))
+        style = xpu_top.Style(color=False, ascii_only=True)
+        out = xpu_top.render_once(snap, xpu_top.History(), None, 100, style)
+        self.assertIn("pmu(EPERM)", out)
+
+    def test_footer_mentions_keys_and_cost(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        style = xpu_top.Style(color=False, ascii_only=True)
+        cost = xpu_top.CostInfo(0.28, 17 * 1024, 0.03, 60)
+        out = xpu_top.render_once(snap, xpu_top.History(), cost, 100, style)
+        self.assertIn("q quit", out)
+        self.assertIn("0.28 ms/tick", out)
+
+
+class TestHistory(unittest.TestCase):
+    def test_ring_is_bounded_and_keeps_recent(self):
+        h = xpu_top.History(capacity=3)
+        for i in range(5):
+            snap = xpu_top.Snapshot(float(i), "w", (sample_gpu(watts=float(i)),), (), ())
+            h.push(snap)
+        self.assertEqual(len(h.power("GPU0")), 3)
+        self.assertEqual(h.power("GPU0")[-1], 4.0)
+
+
+class TestProcessTable(unittest.TestCase):
+    def test_rows_and_partial_visibility_hint(self):
+        procs = (xpu_top.ProcSample(141102, "root", "VLLM::EngineCore", "GPU0",
+                                    29_680_000_000, {"rcs": 0.0, "ccs": 99.8, "bcs": 0.1}, 99.8),)
+        out = "\n".join(xpu_top.process_table(procs, 100, xpu_top.Style(False, True)))
+        self.assertIn("141102", out)
+        self.assertIn("VLLM::EngineCore", out)
+        self.assertIn("99.8", out)
+
+    def test_empty_table_says_root_hint(self):
+        out = "\n".join(xpu_top.process_table((), 100, xpu_top.Style(False, True)))
+        self.assertIn("root", out.lower())
+
+
+class TestToJson(unittest.TestCase):
+    def test_json_is_parseable_and_has_provenance(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        d = json.loads(xpu_top.to_json(snap))
+        self.assertEqual(d["gpus"][0]["util_source"], "pmu")
+        self.assertEqual(d["degraded"], [])
+        self.assertEqual(d["gpus"][0]["vram_source"], "fdinfo-visible")
+
+    def test_csv_has_header_and_one_row_per_gpu(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(0), sample_gpu(1)), (), ())
+        rows = xpu_top.to_csv(snap).strip().splitlines()
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(rows[0].startswith("gpu,index,"))
+
+    def test_none_metrics_serialize_as_null(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(watts=None, util=None),), (), ())
+        self.assertIsNone(json.loads(xpu_top.to_json(snap))["gpus"][0]["watts"])
+
+
 if __name__ == "__main__":
     unittest.main()

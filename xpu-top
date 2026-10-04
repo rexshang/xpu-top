@@ -732,3 +732,293 @@ def exit_code_for(snap: Snapshot, events) -> int:
     if "crit" in levels:
         return 2
     return 0
+
+
+# ---------------------------------------------------------------- rendering
+# Pure functions only: no sysfs, no sleeping, no logging. Everything below
+# turns a Snapshot into text, which is what makes --once script-safe and the
+# TUI testable.
+
+RESET = "\x1b[0m"
+DASH = "—"
+SPARK = "▁▂▃▄▅▆▇█"
+SPARK_ASCII = ".:-=+*#"
+
+
+class Style:
+    def __init__(self, color: bool = True, ascii_only: bool = False) -> None:
+        self.color = color
+        self.ascii_only = ascii_only
+
+    def paint(self, text: str, code: str) -> str:
+        return f"{code}{text}{RESET}" if self.color and code else text
+
+
+COLORS = {"green": "\x1b[32m", "yellow": "\x1b[33m", "red": "\x1b[31m",
+          "dim": "\x1b[2m", "cyan": "\x1b[36m", "bold": "\x1b[1m"}
+
+
+def layout_for(width: int) -> str:
+    if width >= 100:
+        return "wide"
+    if width >= 80:
+        return "medium"
+    return "narrow"
+
+
+def bar(fraction: float, width: int, style: Style, hot: bool = False) -> str:
+    fraction = min(1.0, max(0.0, fraction))
+    filled = int(round(fraction * width))
+    glyph = "#" if style.ascii_only else "█"
+    empty = "." if style.ascii_only else "░"
+    body = glyph * filled + empty * (width - filled)
+    if hot:
+        # last 15 % of the scale is the danger zone
+        danger_from = int(width * 0.85)
+        if filled > danger_from:
+            danger = glyph * (filled - danger_from)
+            return style.paint(body[:danger_from] + danger, COLORS["red"])
+    return body
+
+
+def sparkline(values, width: int, style: Style) -> str:
+    glyphs = SPARK_ASCII if style.ascii_only else SPARK
+    vals = list(values)[-width:]
+    if not vals:
+        return " " * width
+    lo, hi = min(vals), max(vals)
+    span = hi - lo
+    if span <= 0:
+        return glyphs[0] * len(vals)
+    out = "".join(glyphs[min(int((v - lo) / span * (len(glyphs) - 1)), len(glyphs) - 1)]
+                  for v in vals)
+    return out.ljust(width)
+
+
+def _fmt(value, digits=1, suffix="", dash=DASH):
+    return dash if value is None else f"{value:.{digits}f}{suffix}"
+
+
+def _temp_color(temp: Temp) -> str:
+    """Colour by fraction of the sensor's own critical limit consumed."""
+    if temp.celsius is None or not temp.crit:
+        return COLORS["dim"]
+    frac = temp.celsius / temp.crit
+    if frac >= 0.85:
+        return COLORS["red"]
+    if frac >= 0.70:
+        return COLORS["yellow"]
+    return COLORS["green"]
+
+
+class History:
+    def __init__(self, capacity: int = 600) -> None:
+        self.capacity = capacity
+        self._power: dict[str, deque] = {}
+        self._util: dict[str, deque] = {}
+        self.peaks: dict[tuple[str, str], float] = {}
+
+    def push(self, snap: Snapshot) -> None:
+        for gpu in snap.gpus:
+            card = f"GPU{gpu.index}"
+            pw = self._power.setdefault(card, deque(maxlen=self.capacity))
+            ut = self._util.setdefault(card, deque(maxlen=self.capacity))
+            if gpu.watts is not None:
+                pw.append(gpu.watts)
+            if gpu.util_pct is not None:
+                ut.append(gpu.util_pct)
+            for temp in gpu.temps:
+                if temp.celsius is not None:
+                    key = (card, temp.label)
+                    self.peaks[key] = max(self.peaks.get(key, -273.15), temp.celsius)
+
+    def power(self, card: str) -> list[float]:
+        return list(self._power.get(card, ()))
+
+    def util(self, card: str) -> list[float]:
+        return list(self._util.get(card, ()))
+
+    def reset_peaks(self) -> None:
+        self.peaks.clear()
+
+
+def _power_block(gpu: GpuSample, hist: History, width: int, style: Style) -> list[str]:
+    frac = None if gpu.watts is None or not gpu.pl1_watts else gpu.watts / gpu.pl1_watts
+    lines = [f"POWER  {_fmt(gpu.watts, 1, ' W'):>9}  {bar(frac or 0.0, max(10, width - 26), style)}"]
+    lines.append(f"  /{_fmt(gpu.pl1_watts, 0, ' W')} PL1 · {_fmt(gpu.pl2_watts, 0, ' W')} PL2"
+                 f"   {sparkline(hist.power(f'GPU{gpu.index}'), 24, style)}")
+    return lines
+
+
+def _util_block(gpu: GpuSample, hist: History, width: int, style: Style) -> list[str]:
+    engines = " ".join(f"{k}0 {_fmt(v, 0, '%'):>5}" for k, v in sorted(gpu.engine_pct.items()))
+    lines = [f"UTIL   {_fmt(gpu.util_pct, 0, '%'):>9}  "
+             f"{bar((gpu.util_pct or 0.0) / 100.0, max(10, width - 26), style)}"]
+    lines.append(f"  {engines}")
+    lines.append(f"  {sparkline(hist.util(f'GPU{gpu.index}'), 24, style)}")
+    return lines
+
+
+def _temp_block(gpu: GpuSample, width: int, style: Style) -> list[str]:
+    lines = []
+    for temp in gpu.temps:
+        if temp.label.startswith("vram_ch_"):
+            continue
+        frac = None if temp.celsius is None or not temp.crit else temp.celsius / temp.crit
+        marker = ""
+        if temp.advisory_max and temp.crit:
+            marker = " °"          # Intel's advisory package maximum
+        body = bar(frac or 0.0, max(8, width - 30), style)
+        lines.append(style.paint(
+            f"{temp.label:<6}{_fmt(temp.celsius, 0, '°C'):>6}  {body} "
+            f"{_fmt(temp.crit, 0, '°C')}{marker}", _temp_color(temp)))
+    rest = [f"{t.label} {_fmt(t.celsius, 0, '°C')}" for t in gpu.temps
+            if t.label in ("mctrl", "pcie")]
+    chans = [t for t in gpu.temps if t.label.startswith("vram_ch_")]
+    if chans:
+        hottest = max((t for t in chans if t.celsius is not None),
+                      key=lambda t: t.celsius, default=None)
+        if hottest:
+            rest.append(f"hottest {hottest.label} {_fmt(hottest.celsius, 0, '°C')}")
+    if rest:
+        lines.append("  " + "  ".join(rest))
+    return lines
+
+
+def gpu_panel(gpu: GpuSample, hist: History, width: int, style: Style) -> list[str]:
+    card = f"GPU{gpu.index}"
+    if not gpu.online:
+        return [style.paint(f"{card} OFFLINE:{gpu.error or 'unknown'}", COLORS["red"])]
+    layout = layout_for(width)
+    header = (f"{card}  {gpu.name}  {gpu.bdf}   [util: "
+              f"{'c6-derived' if gpu.util_source == 'c6' else gpu.util_source}]")
+    lines = [style.paint(header, COLORS["bold"])]
+
+    if layout == "wide":
+        cols = [("POWER", _power_block(gpu, hist, width // 3 - 2, style)),
+                ("UTIL", _util_block(gpu, hist, width // 3 - 2, style)),
+                ("TEMP", _temp_block(gpu, width // 3 - 2, style))]
+        height = max(len(c[1]) for c in cols)
+        for row in range(height):
+            parts = []
+            for _, block in cols:
+                cell = block[row] if row < len(block) else ""
+                parts.append(cell.ljust(width // 3 - 2)[:width // 3 - 2])
+            lines.append(" " + " ".join(p.rstrip() for p in parts).rstrip())
+    else:
+        lines += _power_block(gpu, hist, width - 2, style)
+        lines += _util_block(gpu, hist, width - 2, style)
+        lines += _temp_block(gpu, width - 2, style)
+
+    clk = gpu.clocks
+    lines.append(f"clocks act {_fmt(clk.act_mhz, 0, ' MHz', dash=DASH)} / req "
+                 f"{_fmt(clk.req_mhz, 0, ' MHz', dash=DASH)} "
+                 f"({_fmt(clk.min_mhz, 0, dash=DASH)}-{_fmt(clk.max_mhz, 0, dash=DASH)}, "
+                 f"rpn {_fmt(clk.rpn_mhz, 0, dash=DASH)})   fan {_fmt(gpu.fan_rpm, 0, ' RPM')}")
+
+    vfrac = None
+    if gpu.vram_used_bytes is not None and gpu.vram_total_bytes:
+        vfrac = gpu.vram_used_bytes / gpu.vram_total_bytes
+    suffix = {"fdinfo-visible": "Σ visible clients, unprivileged — may be low",
+              "xpu-smi": "total from xpu-smi",
+              "unavailable": "total unavailable"}[gpu.vram_source]
+    lines.append(f"vram   {bar(vfrac or 0.0, 24, style)} "
+                 f"{_fmt(None if gpu.vram_used_bytes is None else gpu.vram_used_bytes / 2**30, 1)}"
+                 f"/{_fmt(None if gpu.vram_total_bytes is None else gpu.vram_total_bytes / 2**30, 1)}"
+                 f" GiB  ({suffix})")
+
+    reasons = gpu.throttle_reasons or ("none",)
+    lines.append(f"throttle: {','.join(reasons)}")
+    if layout != "narrow":
+        chans = [t for t in gpu.temps if t.label.startswith("vram_ch_")]
+        if chans:
+            cells = " ".join(_fmt(t.celsius, 0, dash="·") for t in chans)
+            lines.append(f"VRAM CH {cells} °C   (ch0→ch15)")
+    return lines
+
+
+def process_table(procs, width: int, style: Style) -> list[str]:
+    lines = ["PROCESSES  (top by GPU share; Σ visible clients only — run as root to see all)"]
+    lines.append(f"{'PID':>7} {'USER':<8} {'GPU':<5} {'VRAM-MiB':>10} "
+                 f"{'rcs%':>6} {'ccs%':>6} {'bcs%':>6} {'card%':>6}  COMMAND")
+    if not procs:
+        lines.append("      no visible GPU clients (as root you would see all of them)")
+    for proc in procs:
+        eng = proc.engine_pct
+        lines.append(f"{proc.pid:>7} {proc.user[:8]:<8} {proc.card:<5} "
+                     f"{proc.vram_bytes / 2**20:>10.1f} "
+                     f"{_fmt(eng.get('rcs'), 1):>6} {_fmt(eng.get('ccs'), 1):>6} "
+                     f"{_fmt(eng.get('bcs'), 1):>6} {_fmt(proc.share_pct, 1):>6}  {proc.command}")
+    return lines
+
+
+KEY_HINTS = ("q quit · p pause · s sort · T theme · +/- interval · 1/2 pin card · "
+             "r reset peaks · w watch · j json")
+
+
+def footer(cost: CostInfo | None, log_path: str | None, width: int, style: Style) -> str:
+    if cost is not None:
+        perf = (f"mon {cost.tick_ms:.2f} ms/tick · RSS {cost.rss_kib // 1024} MiB · "
+                f"{cost.cpu_pct:.2f} % cpu")
+    else:
+        perf = "mon —"
+    log = f" · log {log_path}" if log_path else ""
+    return style.paint(f"{perf}{log}", COLORS["dim"]) + "\n" + style.paint(KEY_HINTS, COLORS["dim"])
+
+
+def render_once(snap: Snapshot, hist: History, cost: CostInfo | None, width: int,
+                style: Style) -> str:
+    out: list[str] = []
+    for i, gpu in enumerate(snap.gpus):
+        if i:
+            out.append("")
+        out += gpu_panel(gpu, hist, width, style)
+    out.append("")
+    out += process_table(snap.procs, width, style)
+    if snap.degraded:
+        out.append(style.paint("degraded: " + ", ".join(snap.degraded), COLORS["yellow"]))
+    out.append(footer(cost, None, width, style))
+    return "\n".join(out)
+
+
+def to_json(snap: Snapshot) -> str:
+    gpus = []
+    for gpu in snap.gpus:
+        gpus.append({
+            "index": gpu.index, "name": gpu.name, "bdf": gpu.bdf, "online": gpu.online,
+            "error": gpu.error, "watts": gpu.watts, "pl1_watts": gpu.pl1_watts,
+            "pl2_watts": gpu.pl2_watts, "util_pct": gpu.util_pct,
+            "util_source": gpu.util_source, "engine_pct": gpu.engine_pct,
+            "c6_idle_pct": gpu.c6_idle_pct, "fan_rpm": gpu.fan_rpm,
+            "throttle_reasons": list(gpu.throttle_reasons),
+            "vram_used_bytes": gpu.vram_used_bytes,
+            "vram_total_bytes": gpu.vram_total_bytes,
+            "vram_source": gpu.vram_source,
+            "clocks": {"act_mhz": gpu.clocks.act_mhz, "req_mhz": gpu.clocks.req_mhz,
+                       "min_mhz": gpu.clocks.min_mhz, "max_mhz": gpu.clocks.max_mhz,
+                       "rpn_mhz": gpu.clocks.rpn_mhz, "rp0_mhz": gpu.clocks.rp0_mhz},
+            "temps": [{"label": tp.label, "celsius": tp.celsius, "crit": tp.crit,
+                       "emergency": tp.emergency, "advisory_max": tp.advisory_max}
+                      for tp in gpu.temps],
+        })
+    return json.dumps({
+        "wall": snap.wall,
+        "gpus": gpus,
+        "procs": [{"pid": p.pid, "user": p.user, "command": p.command, "card": p.card,
+                   "vram_bytes": p.vram_bytes, "engine_pct": p.engine_pct,
+                   "share_pct": p.share_pct} for p in snap.procs],
+        "degraded": list(snap.degraded),
+    }, indent=2)
+
+
+def to_csv(snap: Snapshot) -> str:
+    rows = ["gpu,index,bdf,online,watts,pl1_watts,util_pct,util_source,pkg_celsius,"
+            "vram_celsius,vram_used_bytes,vram_total_bytes,vram_source,fan_rpm,throttle"]
+    for gpu in snap.gpus:
+        temps = {t.label: t.celsius for t in gpu.temps}
+        rows.append(",".join(str(v) for v in (
+            f"GPU{gpu.index}", gpu.index, gpu.bdf, gpu.online, gpu.watts, gpu.pl1_watts,
+            gpu.util_pct, gpu.util_source, temps.get("pkg"), temps.get("vram"),
+            gpu.vram_used_bytes, gpu.vram_total_bytes, gpu.vram_source, gpu.fan_rpm,
+            "|".join(gpu.throttle_reasons) or "none")))
+    return "\n".join(rows)
