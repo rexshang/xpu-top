@@ -632,3 +632,103 @@ class FdinfoSource:
     def _command(self, pid: int) -> str:
         raw = read_text(self.proc_root / str(pid) / "cmdline") or ""
         return raw.replace("\0", " ").strip()[:24] or "?"
+
+
+logger = logging.getLogger("xpu_top")
+
+
+@dataclass(frozen=True)
+class Event:
+    wall: str
+    card: str
+    sensor: str
+    level: str                 # "crit" | "emergency" | "recovery"
+    value: float
+    limit: float
+
+
+class ThresholdWatcher:
+    """Level changes of every temperature sensor, with hysteresis on recovery."""
+
+    def __init__(self, hysteresis_c: float = 5.0) -> None:
+        self.hysteresis_c = hysteresis_c
+        self._state: dict[tuple[str, str], str] = {}
+
+    def _level(self, temp: Temp) -> str:
+        if temp.celsius is None or temp.crit is None:
+            return "normal"
+        if temp.emergency is not None and temp.celsius >= temp.emergency:
+            return "emergency"
+        if temp.celsius >= temp.crit:
+            return "crit"
+        return "normal"
+
+    def evaluate(self, snap: Snapshot) -> list[Event]:
+        events: list[Event] = []
+        for gpu in snap.gpus:
+            card = f"GPU{gpu.index}"
+            for temp in gpu.temps:
+                key = (card, temp.label)
+                raw = self._level(temp)
+                prev = self._state.get(key, "normal")
+                if raw == "normal" and prev != "normal":
+                    # recovery only clears the hysteresis band below the limit we
+                    # tripped, so a value that dips just under crit does not flap
+                    limit = self._limit_for(gpu, temp, prev)
+                    if limit is not None and temp.celsius is not None \
+                            and temp.celsius >= limit - self.hysteresis_c:
+                        continue
+                if raw == prev:
+                    continue
+                self._state[key] = raw
+                limit = self._limit_for(gpu, temp, raw) or 0.0
+                value = temp.celsius if temp.celsius is not None else 0.0
+                level = "recovery" if raw == "normal" else raw
+                events.append(Event(snap.wall, card, temp.label, level, value, limit))
+        return events
+
+    @staticmethod
+    def _limit_for(gpu: GpuSample, temp: Temp, level: str) -> float | None:
+        """The limit a given level refers to: crit -> _crit, emergency -> _emergency."""
+        if level == "emergency":
+            return temp.emergency
+        return temp.crit
+
+    def sticky(self) -> tuple[str, ...]:
+        out = []
+        for (card, sensor), level in sorted(self._state.items()):
+            if level in ("crit", "emergency"):
+                out.append(f"{card} {sensor} {level}")
+        return tuple(out)
+
+
+class EventLog:
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.writable = True
+
+    def write(self, events) -> None:
+        for event in events:
+            self._write_one(event)
+
+    def _write_one(self, event: Event) -> None:
+        line = json.dumps({"wall": event.wall, "card": event.card, "sensor": event.sensor,
+                           "level": event.level, "value": event.value,
+                           "limit": event.limit})
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path, "a") as f:
+                f.write(line + "\n")
+        except OSError as exc:
+            if self.writable:   # warn once, never spam a broken log path
+                logger.warning("event log %s unwritable: %s", self.path, exc)
+            self.writable = False
+
+
+def exit_code_for(snap: Snapshot, events) -> int:
+    levels = {e.level for e in events}
+    if "emergency" in levels:
+        return 3
+    if "crit" in levels:
+        return 2
+    return 0

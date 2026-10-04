@@ -1,4 +1,4 @@
-import ctypes, importlib.machinery, importlib.util, os, pathlib, sys, unittest
+import ctypes, importlib.machinery, importlib.util, json, logging, os, pathlib, sys, unittest
 
 _loader = importlib.machinery.SourceFileLoader(
     "xpu_top", str(pathlib.Path(__file__).with_name("xpu-top"))
@@ -371,6 +371,101 @@ class TestFdinfoSource(FakeProcTestCase):
     def test_parse_fdinfo_rejects_non_drm(self):
         self.assertIsNone(xpu_top.parse_fdinfo("pos:\t0\n"))
         self.assertEqual(xpu_top.parse_fdinfo(drm_fdinfo())["drm-client-id"], "7351")
+
+
+def make_snapshot(celsius=80.0, crit=100.0, emergency=125.0, card="GPU0",
+                  wall="2026-10-04T00:00:00+00:00", vram_celsius=44.0):
+    temps = (xpu_top.Temp("pkg", celsius, crit, emergency, 60.0),
+             xpu_top.Temp("vram", vram_celsius, 105.0, 120.0, None))
+    gpu = xpu_top.GpuSample(0, "Intel Arc Pro B70", "0000:05:00.0", 0, 40.0, 230.0, 460.0,
+                            10.0, "pmu", {"rcs": 10.0}, temps,
+                            xpu_top.Clocks(2800, 2800, 400, 2800, 400, 2800),
+                            (), 673, 30_000_000_000, 32_656_000_000, "fdinfo-visible",
+                            90.0, True, None)
+    return xpu_top.Snapshot(1.0, wall, (gpu,), (), ())
+
+
+class TestThresholdWatcher(unittest.TestCase):
+    def setUp(self):
+        self.w = xpu_top.ThresholdWatcher()
+
+    def test_below_crit_emits_nothing(self):
+        self.assertEqual(self.w.evaluate(make_snapshot(80.0)), [])
+
+    def test_crossing_crit_emits_crit_event(self):
+        e = self.w.evaluate(make_snapshot(101.0))
+        self.assertEqual(len(e), 1)
+        self.assertEqual((e[0].level, e[0].limit, e[0].card, e[0].sensor),
+                         ("crit", 100.0, "GPU0", "pkg"))
+
+    def test_crit_to_emergency_escalates(self):
+        self.w.evaluate(make_snapshot(101.0))
+        e = self.w.evaluate(make_snapshot(126.0))
+        self.assertEqual([x.level for x in e], ["emergency"])
+
+    def test_hysteresis_suppresses_flapping(self):
+        self.w.evaluate(make_snapshot(101.0))
+        self.assertEqual(self.w.evaluate(make_snapshot(96.0)), [])
+        self.assertEqual(self.w.evaluate(make_snapshot(101.0)), [])
+
+    def test_recovery_emits_recovery_and_clears_sticky(self):
+        self.w.evaluate(make_snapshot(101.0))
+        self.assertTrue(self.w.sticky())
+        e = self.w.evaluate(make_snapshot(90.0))
+        self.assertEqual([x.level for x in e], ["recovery"])
+        self.assertEqual(self.w.sticky(), ())
+
+    def test_missing_sensor_never_fires(self):
+        snap = make_snapshot()
+        gpu = snap.gpus[0]
+        cold = xpu_top.replace(gpu, temps=(xpu_top.Temp("pkg", None, 100.0, 125.0, 60.0),))
+        self.assertEqual(self.w.evaluate(xpu_top.replace(snap, gpus=(cold,))), [])
+
+    def test_advisory_max_is_not_a_limit(self):
+        # 70 C is above temp2_max (60 C) but below crit: no event, no sticky
+        self.assertEqual(self.w.evaluate(make_snapshot(70.0)), [])
+        self.assertEqual(self.w.sticky(), ())
+
+    def test_every_alerting_sensor_reported(self):
+        e = self.w.evaluate(make_snapshot(126.0, vram_celsius=126.0))
+        self.assertEqual(sorted(x.sensor for x in e), ["pkg", "vram"])
+
+
+class TestExitCode(unittest.TestCase):
+    def test_crit_maps_to_two_and_emergency_to_three(self):
+        crit = xpu_top.Event("t", "GPU0", "pkg", "crit", 101.0, 100.0)
+        emerg = xpu_top.Event("t", "GPU0", "pkg", "emergency", 126.0, 125.0)
+        self.assertEqual(xpu_top.exit_code_for(make_snapshot(101.0), [crit]), 2)
+        self.assertEqual(xpu_top.exit_code_for(make_snapshot(126.0), [emerg]), 3)
+        self.assertEqual(xpu_top.exit_code_for(make_snapshot(80.0), []), 0)
+
+
+class TestEventLog(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_writes_jsonl_lines(self):
+        path = self.dir / "events.log"
+        log = xpu_top.EventLog(path)
+        log.write([xpu_top.Event("t", "GPU0", "pkg", "crit", 101.0, 100.0),
+                   xpu_top.Event("t", "GPU0", "pkg", "recovery", 90.0, 100.0)])
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["sensor"], "pkg")
+        self.assertEqual(rows[0]["level"], "crit")
+
+    def test_unwritable_path_warns_once_and_keeps_going(self):
+        blocker = self.dir / "blocker"
+        blocker.write_text("not a directory\n")
+        log = xpu_top.EventLog(blocker / "events.log")
+        with self.assertLogs("xpu_top", level="WARNING") as cap:
+            log.write([xpu_top.Event("t", "GPU0", "pkg", "crit", 101.0, 100.0)])
+            log.write([xpu_top.Event("t", "GPU0", "pkg", "crit", 101.0, 100.0)])
+        self.assertFalse(log.writable)
+        self.assertEqual(len([r for r in cap.records if "event log" in r.getMessage()]), 1)
 
 
 if __name__ == "__main__":
