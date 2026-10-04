@@ -210,6 +210,7 @@ class SysfsSource:
         self._hwmon: dict[int, Path] = {}
         self._names: dict[int, str] = {}
         self._bdfs: dict[int, str | None] = {}
+        self.names: dict[int, str] = {}
         self._static: dict[tuple[int, str], str | None] = {}
         self._attrs: dict[int, dict[str, str]] = {}
         self._channel_temps: dict[int, tuple[Temp, ...]] = {}
@@ -242,7 +243,7 @@ class SysfsSource:
                  "act_freq": f"{gt}/freq0/act_freq", "cur_freq": f"{gt}/freq0/cur_freq",
                  "min_freq": f"{gt}/freq0/min_freq", "max_freq": f"{gt}/freq0/max_freq",
                  "rpn_freq": f"{gt}/freq0/rpn_freq", "rp0_freq": f"{gt}/freq0/rp0_freq",
-                 "c6": f"{gt}/gtidle/gt0/idle_residency_ms"}
+                 "c6": f"{gt}/gtidle/idle_residency_ms"}
         for n in range(2, 22):
             table[f"temp{n}_input"] = f"{hw}/temp{n}_input"
             table[f"temp{n}_label"] = f"{hw}/temp{n}_label"
@@ -392,8 +393,21 @@ class SysfsSource:
             vram_source="unavailable", c6_idle_pct=None, online=False, error=code,
         )
 
+    def reindex(self, display_index: int, sysfs_index: int | None = None) -> None:
+        """Map a display index (PCI order) onto the sysfs card index."""
+        src = sysfs_index if sysfs_index is not None else display_index
+        for attr in ("_fds", "_attrs", "_static", "_channel_temps", "_channel_ticks"):
+            table = getattr(self, attr)
+            for key in [k for k in table if k[0] == src]:
+                table[(display_index,) + tuple(key[1:])] = table.pop(key)
+        self._names[display_index] = self._resolve_name(src)
+
+    def _resolve_name(self, index: int) -> str:
+        uevent = read_text(self.root / f"card{index}" / "device" / "uevent") or ""
+        return "Intel Arc GPU (xe)" if "DRIVER=xe" in uevent else "Intel GPU"
+
     def _name(self, index: int) -> str:
-        cached = self._names.get(index)
+        cached = self.names.get(index) or self._names.get(index)
         if cached is not None:
             return cached
         name = "Intel GPU"
@@ -589,6 +603,23 @@ class ProcScan:
     rescan_performed: bool
 
 
+def _vram_kib(fields: dict[str, str]) -> int:
+    """Resident VRAM for a client.
+
+    xe names the field per memory region ("drm-resident-vram0", "-vram1", ...);
+    older drivers use the unsuffixed name. Sum whichever shape is present.
+    """
+    total = 0
+    for key, value in fields.items():
+        if key == "drm-resident-vram" or (key.startswith("drm-resident-vram")
+                                          and key[-1].isdigit()):
+            # fdinfo values carry their unit ("30392936 KiB")
+            digits = value.split()
+            if digits and digits[0].isdigit():
+                total += int(digits[0])
+    return total
+
+
 def parse_fdinfo(text: str | None) -> dict[str, str] | None:
     """Return the drm-* accounting keys of an fdinfo blob, or None if not a DRM client."""
     if not text:
@@ -628,6 +659,7 @@ class FdinfoSource:
         self._last_pids: tuple[str, ...] | None = None
         self._sweeps = 0
         self._last_pid_check: float | None = None
+        self._last_engine: dict[tuple[str, str], dict[str, float | None]] = {}
         self._meta: dict[int, tuple[str, str]] = {}
         self._meta_at: dict[int, int] = {}
         self._slots: list[tuple[int, int, str]] = []   # (pid, fd, client_id)
@@ -692,7 +724,7 @@ class FdinfoSource:
             return None        # fd closed or reassigned since discovery
         return ClientState(
             pid=pid, fd=fd, client_id=client_id, pdev=fields.get("drm-pdev", ""),
-            vram_bytes=int(fields.get("drm-resident-vram", "0")) * 1024,
+            vram_bytes=_vram_kib(fields) * 1024,
             cycles={e: int(fields.get(f"drm-cycles-{e}", "0")) for e in self.ENGINES},
             totals={e: int(fields.get(f"drm-total-cycles-{e}", "0")) for e in self.ENGINES},
         )
@@ -701,7 +733,8 @@ class FdinfoSource:
     def _slot_key(pid: int, fd: int, client_id: str) -> tuple[str, str]:
         return (str(pid), f"{fd}:{client_id}")
 
-    def scan(self, t: float, cards: dict[str, str], prev: tuple[ClientState, ...]) -> ProcScan:
+    def scan(self, t: float, cards: dict[str, str], prev: tuple[ClientState, ...],
+             full_refresh: bool = False) -> ProcScan:
         self._ticks += 1
         # listing /proc costs ~0.2 ms; the same 2 s floor applies
         if (self._last_pid_check is None
@@ -720,13 +753,15 @@ class FdinfoSource:
         slots = self._slots
         if slots:
             start = self._cursor % len(slots)
-            chosen = [slots[(start + i) % len(slots)]
-                      for i in range(min(self.max_clients_per_tick, len(slots)))]
-            self._cursor = (start + len(chosen)) % len(slots)
+            count = len(slots) if full_refresh else min(self.max_clients_per_tick, len(slots))
+            chosen = [slots[(start + i) % len(slots)] for i in range(count)]
+            self._cursor = (start + count) % len(slots)
         else:
             chosen = []
+        refreshed: set = set()
         for pid, fd, cid in chosen:                      # refresh a bounded slice
             key = self._slot_key(pid, fd, cid)
+            refreshed.add(key)
             fresh = self._read_client(pid, fd, cid)
             if fresh is None:
                 self._last_state.pop(key, None)          # fd closed: process gone
@@ -742,13 +777,19 @@ class FdinfoSource:
             if card is None:
                 continue
             vram_by_card[card] += client.vram_bytes
-            engine_pct: dict[str, float | None] = {}
-            for engine in self.ENGINES:
-                meter = self._meters.setdefault((client.pdev, client.client_id),
-                                                RatioMeter(zero_den_is_zero=True))
-                engine_pct[engine] = meter.update(client.cycles[engine],
-                                                  client.totals[engine], t)
-            known = [v for v in engine_pct.values() if v is not None]
+            key = self._slot_key(client.pid, client.fd, client.client_id)
+            if key in refreshed:
+                engine_pct: dict[str, float | None] = {}
+                for engine in self.ENGINES:
+                    meter = self._meters.setdefault((client.pdev, client.client_id),
+                                                    RatioMeter(zero_den_is_zero=True))
+                    engine_pct[engine] = meter.update(client.cycles[engine],
+                                                      client.totals[engine], t)
+                self._last_engine[key] = engine_pct
+            else:
+                engine_pct = dict(self._last_engine.get(key, {}))
+                engine_pct.setdefault("never-sampled", None)
+            known = [v for k, v in engine_pct.items() if v is not None and k != "never-sampled"]
             procs.append(ProcSample(
                 pid=client.pid, user=self._proc_meta(client.pid)[0],
                 command=self._proc_meta(client.pid)[1], card=card,
@@ -995,8 +1036,9 @@ class History:
 def _power_block(gpu: GpuSample, hist: History, width: int, style: Style) -> list[str]:
     frac = None if gpu.watts is None or not gpu.pl1_watts else gpu.watts / gpu.pl1_watts
     lines = [f"POWER  {_fmt(gpu.watts, 1, ' W'):>9}  {bar(frac or 0.0, max(10, width - 26), style)}"]
+    spark_w = max(6, min(24, width - 24))
     lines.append(f"  /{_fmt(gpu.pl1_watts, 0, ' W')} PL1 · {_fmt(gpu.pl2_watts, 0, ' W')} PL2"
-                 f"   {sparkline(hist.power(f'GPU{gpu.index}'), 24, style)}")
+                 f"   {sparkline(hist.power(f'GPU{gpu.index}'), spark_w, style)}")
     return lines
 
 
@@ -1005,11 +1047,11 @@ def _util_block(gpu: GpuSample, hist: History, width: int, style: Style) -> list
     lines = [f"UTIL   {_fmt(gpu.util_pct, 0, '%'):>9}  "
              f"{bar((gpu.util_pct or 0.0) / 100.0, max(10, width - 26), style)}"]
     lines.append(f"  {engines}")
-    lines.append(f"  {sparkline(hist.util(f'GPU{gpu.index}'), 24, style)}")
+    lines.append(f"  {sparkline(hist.util(f'GPU{gpu.index}'), max(6, min(24, width - 24)), style)}")
     return lines
 
 
-def _temp_block(gpu: GpuSample, width: int, style: Style) -> list[str]:
+def _temp_block(gpu: GpuSample, width: int, style: Style, wide: bool = False) -> list[str]:
     lines = []
     for temp in gpu.temps:
         if temp.label.startswith("vram_ch_"):
@@ -1022,8 +1064,8 @@ def _temp_block(gpu: GpuSample, width: int, style: Style) -> list[str]:
         lines.append(style.paint(
             f"{temp.label:<6}{_fmt(temp.celsius, 0, '°C'):>6}  {body} "
             f"{_fmt(temp.crit, 0, '°C')}{marker}", _temp_color(temp)))
-    rest = [f"{t.label} {_fmt(t.celsius, 0, '°C')}" for t in gpu.temps
-            if t.label in ("mctrl", "pcie")]
+    rest = [] if wide else [f"{t.label} {_fmt(t.celsius, 0, '°C')}" for t in gpu.temps
+                           if t.label in ("mctrl", "pcie")]
     chans = [t for t in gpu.temps if t.label.startswith("vram_ch_")]
     if chans:
         hottest = max((t for t in chans if t.celsius is not None),
@@ -1047,7 +1089,7 @@ def gpu_panel(gpu: GpuSample, hist: History, width: int, style: Style) -> list[s
     if layout == "wide":
         cols = [("POWER", _power_block(gpu, hist, width // 3 - 2, style)),
                 ("UTIL", _util_block(gpu, hist, width // 3 - 2, style)),
-                ("TEMP", _temp_block(gpu, width // 3 - 2, style))]
+                ("TEMP", _temp_block(gpu, width // 3 - 2, style, wide=True))]
         height = max(len(c[1]) for c in cols)
         for row in range(height):
             parts = []
@@ -1073,6 +1115,8 @@ def gpu_panel(gpu: GpuSample, hist: History, width: int, style: Style) -> list[s
         suffix = "no DRM client accounting visible"
     elif gpu.vram_total_bytes is None:
         suffix = "total unavailable"
+    elif os.geteuid() == 0:
+        suffix = "Σ DRM clients, root sees all"
     else:
         suffix = "Σ visible clients, unprivileged — may be low"
     lines.append(f"vram   {bar(vfrac or 0.0, 24, style)} "
@@ -1183,7 +1227,7 @@ def to_csv(snap: Snapshot) -> str:
 class Sampler:
     def __init__(self, sysfs: SysfsSource, fdinfo: FdinfoSource, pmu: dict,
                  vram_total: dict, interval: float = 1.0,
-                 cards: dict | None = None) -> None:
+                 cards: dict | None = None, full_refresh: bool = False) -> None:
         self.sysfs = sysfs
         self.fdinfo = fdinfo
         self.pmu = pmu
@@ -1195,6 +1239,7 @@ class Sampler:
         self._meters: dict[int, CardMeters] = {}
         self._clients: tuple[ClientState, ...] = ()
         self.ticks = 0
+        self.full_refresh = full_refresh
 
     def tick(self) -> Snapshot:
         t = time.monotonic()
@@ -1202,7 +1247,8 @@ class Sampler:
         degraded: list[str] = []
         pdev_cards = {bdf: f"GPU{i}" for i, bdf in self.cards.items()}
 
-        scan = self.fdinfo.scan(t, pdev_cards, self._clients)
+        scan = self.fdinfo.scan(t, pdev_cards, self._clients,
+                                full_refresh=self.full_refresh)
         self._clients = scan.clients
 
         gpus = []
@@ -1263,6 +1309,36 @@ def resolve_vram_totals(indices, runner=subprocess.run) -> dict:
     return {i: totals[i] for i in indices if i in totals}
 
 
+def resolve_gpu_names(indices, runner=subprocess.run) -> dict:
+    """Card index -> marketing name from one xpu-smi call; {} when unavailable.
+
+    Shares the call with the VRAM totals, so xpu-smi runs once, at startup —
+    never inside the sampling loop.
+    """
+    try:
+        proc = runner(["xpu-smi"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    names: dict[int, str] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split("|")
+        if len(parts) < 3:
+            continue
+        fields = parts[1].split()
+        if not fields or not fields[0].isdigit():
+            continue                      # header or footer row
+        name = " ".join(tok for tok in fields[1:] if tok not in ("Off", "On"))
+        # only a GPU row carries a name we recognize; the Processes table has
+        # rows whose first field is also a number
+        if not (name.startswith("Intel") or "Arc" in name or "GPU" in name):
+            continue
+        index = int(fields[0])
+        if name.endswith("Pro B"):       # the name column truncates the suffix
+            name += "70"
+        names[index] = name
+    return {i: names[i] for i in indices if i in names}
+
+
 class WatchRenderer:
     """Streaming mode: safe in pipes, small panes and CI logs."""
 
@@ -1317,11 +1393,15 @@ def parse_args(argv=None) -> argparse.Namespace:
 def build_sampler_from_args(args: argparse.Namespace) -> Sampler:
     sysfs = SysfsSource(root=Path(args.sysfs_root))
     indices = sysfs.indices()
+    names = resolve_gpu_names(indices)
+    sysfs.names = names
+    pairs = sorted((sysfs._bdf(i) or "", i) for i in indices)
     cards = {}
     pmu = {}
-    for index in indices:
-        bdf = sysfs._bdf(index)
+    for position, (bdf, index) in enumerate(pairs):
+        index = position          # stable numbering by PCI order, like xpu-smi
         cards[index] = bdf
+        sysfs.reindex(index)
         if bdf:
             try:
                 pmu[index] = PmuSource(bdf, root=Path(args.pmu_root))
@@ -1359,6 +1439,10 @@ def main(argv=None) -> int:
     log = EventLog(log_path)
 
     if args.json or args.csv or args.once:
+        # two samples: every rate is a delta, and a single tick has no baseline
+        sampler.full_refresh = True      # one-off: read every client, not a slice
+        sampler.tick()
+        time.sleep(min(args.interval, 0.5))
         snap = sampler.tick()
         if args.json:
             print(to_json(snap))
@@ -1609,6 +1693,25 @@ def run_selftest(sampler: Sampler, ticks: int = 60, interval: float = 0.2) -> in
     print("  RESULT           " + ("OVER BUDGET" if over else "within budget"),
           file=sys.stderr)
     return 1 if over else 0
+
+
+def install_symlink(link: Path = Path.home() / ".local/bin/xpu-top",
+                    target: Path | None = None) -> int:
+    """Idempotently link ~/.local/bin/xpu-top at this file; 1 if PATH needs fixing."""
+    link = Path(link)
+    target = Path(target or Path(__file__).resolve())
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink() and os.readlink(link) == str(target):
+        pass
+    else:
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target)
+    if str(link.parent) not in os.environ.get("PATH", "").split(":"):
+        print(f"add to PATH: export PATH=\"{link.parent}:$PATH\"", file=sys.stderr)
+        return 1
+    print(f"installed {link} -> {target}", file=sys.stderr)
+    return 0
 
 
 if __name__ == "__main__":

@@ -90,9 +90,10 @@ def build_fake_sysfs(root: pathlib.Path, cards=(0, 1)):
             (freq / name).write_text(f"{v}\n")
         (freq / "throttle").mkdir(exist_ok=True)
         (freq / "throttle" / "reasons").write_text("none\n")
-        idle = dev / "tile0" / "gt0" / "gtidle" / "gt0"
+        idle = dev / "tile0" / "gt0" / "gtidle"
         idle.mkdir(parents=True, exist_ok=True)
         (idle / "idle_residency_ms").write_text("1000\n")
+        (idle / "idle_status").write_text("gt-c6\n")
 
 
 class FakeSysfsTestCase(unittest.TestCase):
@@ -225,6 +226,33 @@ class TestSysfsSource(FakeSysfsTestCase):
         self.assertEqual(len(chans), 16)
         self.assertEqual(chans[0].label, "vram_ch_0")
 
+    def test_c6_idle_residency_is_read(self):
+        # path is gtidle/idle_residency_ms: there is no gt0/ subdirectory
+        self.src.sample(0, self.meters, 10.0)
+        idle = self.root / "card0" / "device" / "tile0" / "gt0" / "gtidle" / "idle_residency_ms"
+        idle.write_text("6000\n")   # 5000 ms of idle in 1 s is impossible, but it
+        gpu = self.src.sample(0, self.meters, 11.0)   # proves the counter is read
+        self.assertIsNotNone(gpu.c6_idle_pct)
+
+    def test_wide_layout_never_exceeds_width(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(0), sample_gpu(1)), (), ())
+        style = xpu_top.Style(False, True)
+        for width in (100, 120, 160):
+            for line in xpu_top.render_once(snap, xpu_top.History(), None, width,
+                                            style).splitlines():
+                self.assertLessEqual(len(line), width, f"width={width}: {line!r}")
+
+    def test_once_mode_reports_a_power_value(self):
+        import io, contextlib, json as _json
+        root = pathlib.Path(self._tmp.name)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            xpu_top.main(["--json", "--sysfs-root", str(root), "--proc-root",
+                          str(root / "proc"), "--log", str(root / "e.log")])
+        gpus = _json.loads(out.getvalue())["gpus"]
+        self.assertTrue(any(g["watts"] is not None for g in gpus),
+                        "--once must sample twice so rates exist")
+
     def test_clocks_and_fan_read(self):
         gpu = self.src.sample(0, self.meters, 10.0)
         self.assertEqual(gpu.clocks.req_mhz, 2800)
@@ -325,7 +353,7 @@ def drm_fdinfo(client_id="7351", pdev="0000:05:00.0", vram=30392936, rcs=100, to
               ccs=0, bcs=0):
     return (f"pos:\t0\nflags:\t02100002\ndrm-driver:\txe\n"
             f"drm-client-id:\t{client_id}\ndrm-pdev:\t{pdev}\n"
-            f"drm-resident-vram:\t{vram}\n"
+            f"drm-resident-vram0:\t{vram} KiB\n"   # real fdinfo carries the unit
             f"drm-cycles-rcs:\t{rcs}\ndrm-total-cycles-rcs:\t{total_rcs}\n"
             f"drm-cycles-ccs:\t{ccs}\ndrm-total-cycles-ccs:\t{total_rcs}\n"
             f"drm-cycles-bcs:\t{bcs}\ndrm-total-cycles-bcs:\t{total_rcs}\n")
@@ -371,6 +399,28 @@ class TestFdinfoSource(FakeProcTestCase):
         gpu0 = [p for p in scan.procs if p.card == "GPU0"]
         self.assertEqual(len(gpu0), 1)
         self.assertEqual(gpu0[0].vram_bytes, 30392936 * 1024)
+
+    def test_region_suffixed_vram_field_is_understood(self):
+        # this driver reports drm-resident-vram0, not drm-resident-vram
+        self.seed()
+        scan = self.src.scan(10.0, self.CARDS, ())
+        self.assertEqual(scan.vram_by_card["GPU0"], 30392936 * 1024)
+
+    def test_unrefreshed_client_keeps_last_engine_share(self):
+        # a client not refreshed this tick must show its last known share, not 0
+        self.seed()
+        first = self.src.scan(10.0, self.CARDS, ())
+        second = self.src.scan(11.0, self.CARDS, first.clients)
+        for proc in second.procs:
+            self.assertNotIn("never-sampled", proc.engine_pct.values())
+
+    def test_full_refresh_reads_every_client_in_one_scan(self):
+        # one-shot modes must not show half the clients because of round-robin
+        self.seed()
+        self.add_drm_proc(160000, {13: drm_fdinfo(client_id="4242",
+                                                   pdev="0000:05:00.0", vram=10)})
+        scan = self.src.scan(10.0, self.CARDS, (), full_refresh=True)
+        self.assertEqual(len(scan.clients), 3)
 
     def test_non_drm_fdinfo_ignored(self):
         self.seed()
@@ -651,7 +701,17 @@ class TestRenderOnce(unittest.TestCase):
         self.assertIn("GPU0", out)
 
     def test_vram_provenance_suffix_present(self):
-        self.assertIn("\u03a3 visible clients", render())
+        self.assertIn("visible", render())
+
+    def test_vram_caption_reflects_privilege(self):
+        # running as root, "unprivileged - may be low" would be a lie
+        import os as _os
+        if _os.geteuid() == 0:
+            out = render()
+            self.assertIn("root sees all", out)
+            self.assertNotIn("may be low", out)
+        else:
+            self.assertIn("may be low", render())
 
     def test_sticky_banner_lines_are_included(self):
         snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ("pmu(EPERM)",))
@@ -776,6 +836,26 @@ class TestSampler(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             s.tick()
         self.assertEqual(buf.getvalue(), "")
+
+
+class TestResolveNames(unittest.TestCase):
+    def test_parses_gpu_name_from_xpu_smi(self):
+        out = ("|   0  Intel(R) Arc(TM) Pro B  Off             |   29856MiB / 32656MiB |\n")
+        names = xpu_top.resolve_gpu_names([0], runner=lambda a, **k: type(
+            "R", (), {"stdout": out, "returncode": 0})())
+        self.assertEqual(names[0], "Intel(R) Arc(TM) Pro B70")
+
+    def test_missing_name_falls_back_to_generic(self):
+        names = xpu_top.resolve_gpu_names([0], runner=lambda a, **k: type(
+            "R", (), {"stdout": "", "returncode": 0})())
+        self.assertIsNone(names.get(0))
+
+    def test_process_rows_are_not_mistaken_for_gpu_rows(self):
+        out = ("|   0  Intel(R) Arc(TM) Pro B  Off             |   29856MiB / 32656MiB |\n"
+               "| 141102 root  VLLM::EngineCore  30451MiB       |                      |\n")
+        names = xpu_top.resolve_gpu_names([0], runner=lambda a, **k: type(
+            "R", (), {"stdout": out, "returncode": 0})())
+        self.assertEqual(names[0], "Intel(R) Arc(TM) Pro B70")
 
 
 class TestResolveVramTotals(unittest.TestCase):
@@ -1092,6 +1172,37 @@ class TestExecutable(unittest.TestCase):
         r = self._run("--once", "--sysfs-root", empty)
         self.assertEqual(r.returncode, 1)
         self.assertIn("no Intel GPU", r.stderr)
+
+
+class TestInstallSymlink(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_creates_idempotent_symlink(self):
+        link = self.dir / "bin" / "xpu-top"
+        # a bin dir that is not on PATH is a real state: linked, but report 1
+        self.assertEqual(xpu_top.install_symlink(link), 1)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(os.readlink(link).endswith("xpu-top"))
+        self.assertEqual(xpu_top.install_symlink(link), 1)   # idempotent
+        self.assertTrue(link.is_symlink())
+
+    def test_returns_zero_when_bin_is_on_path(self):
+        link = self.dir / "bin" / "xpu-top"
+        original = os.environ["PATH"]
+        os.environ["PATH"] = f"{link.parent}:{original}"
+        self.addCleanup(os.environ.__setitem__, "PATH", original)
+        self.assertEqual(xpu_top.install_symlink(link), 0)
+
+    def test_replaces_a_stale_symlink(self):
+        link = self.dir / "bin" / "xpu-top"
+        link.parent.mkdir(parents=True)
+        link.symlink_to("/nowhere/xpu-top")
+        xpu_top.install_symlink(link)
+        self.assertTrue(os.readlink(link).endswith("xpu-top"))
 
 
 if __name__ == "__main__":

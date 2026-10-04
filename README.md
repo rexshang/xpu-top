@@ -1,0 +1,124 @@
+# xpu-top
+
+An `htop`-style live monitor for Intel Arc GPUs on Linux. Power, utilization,
+temperatures, clocks, throttle reasons, fan, VRAM and per-process attribution —
+with the provenance of every number on screen.
+
+```
+xpu-top                # full-screen dashboard (default)
+xpu-top --watch        # streaming blocks, safe in pipes and small panes
+xpu-top --once         # one plain-text snapshot, exit code carries the verdict
+xpu-top --once --json  # machine-readable
+```
+
+## Install
+
+```sh
+./xpu-top --install        # symlinks ~/.local/bin/xpu-top at this file
+```
+
+Stdlib-only Python ≥ 3.11. No pip packages, no venv.
+
+## Privilege
+
+Unprivileged is fully functional:
+
+| | unprivileged | root |
+|---|---|---|
+| utilization | derived from GT C6 idle residency, tagged `[util: c6-derived]` | per-engine from the xe PMU, tagged `[util: pmu]` |
+| processes | your own only | all, including the root-owned vLLM engines |
+
+For the second row, note that `sudo`'s `secure_path` usually omits `~/.local/bin`:
+
+```sh
+sudo ~/.local/bin/xpu-top        # or
+sudo -n python3 ./xpu-top --all-procs
+```
+
+## Keys
+
+| key | action |
+|---|---|
+| `q` | quit |
+| `p` | pause sampling |
+| `s` | cycle sort (power → util → temp → share) |
+| `T` | theme |
+| `+` / `-` | interval (0.2 s … 10 s) |
+| `1` / `2` / `0` | pin a card / unpin |
+| `r` | reset peak-hold markers |
+| `w` | drop to watch mode |
+| `j` | dump the last snapshot as JSON |
+
+## Flags
+
+`--watch` `--once` `--json` `--csv` `--interval SEC` `--no-color` `--ascii`
+`--all-procs` `--selftest` `--install` `--log PATH` `--history N` `--sort KEY`
+`--version` `--help`
+
+Exit codes: `0` ok · `1` no Intel GPU / bad invocation · `2` a sensor at or above
+its `_crit` · `3` a sensor at or above `_emergency`.
+
+## Reading the display
+
+**Bars are scaled to the driver's own limits, not to what this card happens to do.**
+
+- power bar → PL1 cap (230 W), with PL2 (460 W) printed alongside
+- temperature bar → that sensor's `_crit` (package 100 °C, VRAM 105 °C); green below
+  70 % of crit, yellow to 85 %, red above, with a tick at `_emergency`
+- the faint `°` marker on the package bar is `temp2_max` — Intel's stated 60 °C
+  package maximum. It is an advisory, never an alarm.
+- utilization bars → 100 %
+
+So 60 °C on a 100 °C limit reads green, which is the point: the question is never
+"what number is it" but "how much of the allowance has the card spent".
+
+Two labels are load-bearing:
+
+- `[util: pmu]` vs `[util: c6-derived]` — where utilization came from
+- `Σ visible clients` — the VRAM *used* figure is the sum over DRM clients this
+  process can see. Unprivileged that is a lower bound, and it is labelled as such
+  rather than quietly wrong. The header bar and the process rows read the same
+  number, so they cannot disagree.
+
+Anything unreadable is `—` with a reason, never `0`. `degraded:` lines name what
+is missing and why (e.g. `pmu(EACCES)` when the PMU needs root).
+
+## Threshold events
+
+Crossings are appended to `~/.local/state/xpu-top/events.log` as JSONL
+(`wall`, `card`, `sensor`, `level`, `value`, `limit`), a sticky banner holds the
+condition until it recovers, and recovery uses a 5 °C hysteresis band so a value
+sitting on the limit does not flap the log.
+
+## Cost
+
+The monitor is built to be invisible:
+
+```sh
+sudo ./xpu-top --selftest          # cost, RSS, source availability, non-perturbation
+```
+
+Measured on this box (two Arc Pro B70, one vLLM engine per card): **~8 ms/tick at
+the default 1 s interval, 0.78 % of one core, 23 MiB RSS**, and GPU power
+monitor-on vs monitor-off differing by ~1 W (inside the run-to-run noise of a
+100 W card).
+
+Getting there was mostly about not re-reading things that cannot change: firmware
+thresholds and labels are read once per card, VRAM channel sensors are swept every
+tenth tick, `/proc` discovery only scans pids it has not seen, and the per-process
+panel is refreshed round-robin — because a single xe `fdinfo` read costs ~450 µs of
+driver-side per-client accounting. See `notes/hardware-facts.md` for the measured
+per-operation costs.
+
+There is no GPU cost at all: the sampling loop never opens a `/dev/dri` node and
+never calls Level Zero or sysman. `xpu-smi` runs once at startup for the VRAM total.
+
+## Tests
+
+```sh
+python3 test_xpu-top.py -v
+```
+
+Unit tests against fake sysfs and `/proc` trees, a fake `perf_event_open`, and
+golden rendering output. `test_partial_visibility_is_labelled_not_hidden` chmods a
+fake proc directory to `000`, so run the suite as your normal user rather than root.
