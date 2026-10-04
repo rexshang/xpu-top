@@ -350,3 +350,137 @@ class SysfsSource:
                 advisory_max=self._millis(index, f"temp{n}_max", hw / f"temp{n}_max"),
             ))
         return tuple(out)
+
+
+PERF_EVENT_OPEN = 298  # x86_64 syscall number
+
+
+class PerfAttr(ctypes.Structure):
+    """Full struct perf_event_attr.
+
+    A truncated layout makes perf_event_open fail on xe; the kernel expects at
+    least the config-bearing portion, so keep every documented field.
+    """
+
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("config", ctypes.c_uint64),
+        ("sample_period", ctypes.c_uint64),
+        ("sample_type", ctypes.c_uint64),
+        ("read_format", ctypes.c_uint64),
+        ("flags", ctypes.c_uint64),
+        ("wakeup_events", ctypes.c_uint32),
+        ("bp_type", ctypes.c_uint32),
+        ("config1", ctypes.c_uint64),
+        ("config2", ctypes.c_uint64),
+        ("branch_sample_type", ctypes.c_uint64),
+        ("sample_regs_user", ctypes.c_uint64),
+        ("sample_stack_user", ctypes.c_uint32),
+        ("clockid", ctypes.c_int32),
+        ("sample_regs_intr", ctypes.c_uint64),
+        ("aux_watermark", ctypes.c_uint32),
+        ("sample_max_stack", ctypes.c_uint16),
+        ("__reserved_2", ctypes.c_uint16),
+        ("aux_sample_size", ctypes.c_uint32),
+        ("__reserved_3", ctypes.c_uint64),
+        ("sig_data", ctypes.c_uint64),
+        ("config3", ctypes.c_uint64),
+    ]
+
+
+_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+_libc.syscall.restype = ctypes.c_long
+
+
+def perf_event_open(config: int, pmu_type: int, cpu: int = 0) -> int:
+    attr = PerfAttr()
+    attr.type = pmu_type
+    attr.size = ctypes.sizeof(PerfAttr)
+    attr.config = config
+    ctypes.set_errno(0)
+    fd = _libc.syscall(PERF_EVENT_OPEN, ctypes.byref(attr), ctypes.c_long(-1),
+                       ctypes.c_long(cpu), ctypes.c_long(-1), ctypes.c_ulong(0))
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return fd
+
+
+def pmu_config(event: int, engine_class: int, instance: int = 0) -> int:
+    """Pack an event selector: event bits 0-11, instance 12-19, class 20-27."""
+    return event | (instance << 12) | (engine_class << 20)
+
+
+def read_counters(fd: int) -> int | None:
+    try:
+        raw = os.read(fd, 8)
+    except OSError:
+        return None
+    if len(raw) != 8:
+        return None
+    return struct.unpack("<Q", raw)[0]
+
+
+class PmuSource:
+    """Per-engine utilization from the xe PMU; degrades to unavailable, never raises."""
+
+    def __init__(self, bdf: str, root: Path = Path("/sys/bus/event_source/devices"),
+                 opener=perf_event_open) -> None:
+        self.bdf = bdf
+        self._fds: list[int] = []
+        self._engines: dict[str, tuple[int, int, RatioMeter]] = {}
+        self._freq_fd: int | None = None
+        self.available = False
+        self.reason = "pmu-missing"
+        self._init(root, opener)
+
+    def _init(self, root: Path, opener) -> None:
+        d = Path(root) / ("xe_" + self.bdf.replace(":", "_"))  # e.g. xe_0000_05_00.0
+        pmu_type = read_int(d / "type")
+        if pmu_type is None:
+            return
+        mask = (read_text(d / "cpumask") or "0").split(",")[0] or "0"
+        cpu = int(mask)
+        for name, eclass in ENGINE_CLASS.items():
+            try:
+                active = opener(pmu_config(0x02, eclass), pmu_type, cpu)
+                total = opener(pmu_config(0x03, eclass), pmu_type, cpu)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:  # engine class not present on this device
+                    continue
+                self.reason = f"pmu({errno.errorcode.get(exc.errno or 0, exc.errno)})"
+                self._close_all()
+                return
+            self._engines[name] = (active, total, RatioMeter())
+            self._fds += [active, total]
+        if not self._engines:
+            self.reason = "pmu-no-engines"
+            self._close_all()
+            return
+        self.available = True
+        self.reason = "ok"
+
+    def _close_all(self) -> None:
+        for fd in self._fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._fds = []
+        self._engines = {}
+
+    def sample(self, t: float) -> tuple[dict[str, float | None], int | None]:
+        out: dict[str, float | None] = {}
+        for name, (active_fd, total_fd, meter) in self._engines.items():
+            out[name] = meter.update(read_counters(active_fd), read_counters(total_fd), t)
+        return out, None
+
+    def close(self) -> None:
+        self._close_all()
+        self.available = False
+
+
+def c6_util_pct(c6_idle_pct: float | None) -> float | None:
+    """Utilization implied by GT C6 idle residency."""
+    return None if c6_idle_pct is None else 100.0 - c6_idle_pct

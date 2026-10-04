@@ -1,4 +1,4 @@
-import importlib.machinery, importlib.util, pathlib, sys, unittest
+import ctypes, importlib.machinery, importlib.util, os, pathlib, sys, unittest
 
 _loader = importlib.machinery.SourceFileLoader(
     "xpu_top", str(pathlib.Path(__file__).with_name("xpu-top"))
@@ -169,6 +169,95 @@ class TestSysfsSource(FakeSysfsTestCase):
         self.assertEqual(gpu.clocks.req_mhz, 2800)
         self.assertEqual(gpu.clocks.min_mhz, 400)
         self.assertEqual(gpu.fan_rpm, 673)
+
+
+class FakeOpener:
+    """Stands in for perf_event_open; hands out fake fds backed by a counter dict."""
+
+    def __init__(self, engines=("rcs", "ccs", "bcs"), errno_=None, skip_classes=()):
+        self.engines, self.errno, self.skip_classes = engines, errno_, skip_classes
+        self.opened, self.counters = [], {}
+
+    def __call__(self, config, pmu_type, cpu=0):
+        if self.errno:
+            raise OSError(self.errno, os.strerror(self.errno))
+        eclass = (config >> 20) & 0xFF
+        if eclass in self.skip_classes:
+            raise OSError(2, "No such file or directory")
+        fd = len(self.opened) + 100
+        self.opened.append((config, pmu_type, cpu))
+        self.counters[fd] = 0
+        return fd
+
+
+def build_fake_pmu(root: pathlib.Path, name="xe_0000_05_00.0"):
+    d = root / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "type").write_text("36\n")
+    (d / "cpumask").write_text("0\n")
+    (d / "events").mkdir(exist_ok=True)
+    (d / "events" / "engine-active-ticks").write_text("event=0x02\n")
+    (d / "events" / "engine-total-ticks").write_text("event=0x03\n")
+    return d
+
+
+class TestPmuSource(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name)
+        self.pmu_dir = build_fake_pmu(self.root)
+        self.addCleanup(self._tmp.cleanup)
+        self._real = xpu_top.read_counters
+
+    def tearDown(self):
+        xpu_top.read_counters = self._real
+
+    def _src(self, opener):
+        xpu_top.read_counters = lambda fd: opener.counters.get(fd)
+        return xpu_top.PmuSource("0000:05:00.0", root=self.root, opener=opener)
+
+    def test_available_false_on_eperm(self):
+        s = self._src(FakeOpener(errno_=1))
+        self.assertFalse(s.available)
+        self.assertEqual(s.reason, "pmu(EPERM)")
+
+    def test_enoent_engine_is_skipped_others_survive(self):
+        s = self._src(FakeOpener(skip_classes=(4,)))
+        self.assertTrue(s.available)
+        engine_pct, _ = s.sample(10.0)
+        engine_pct, _ = s.sample(11.0)
+        self.assertNotIn("bcs", engine_pct)
+        self.assertEqual(sorted(engine_pct), ["ccs", "rcs"])
+
+    def test_engine_percent_from_delta(self):
+        opener = FakeOpener()
+        s = self._src(opener)
+        s.sample(10.0)
+        for i, fd in enumerate(opener.counters):  # pairs: active, total, active, total...
+            opener.counters[fd] = 500_000 if i % 2 == 0 else 1_000_000
+        engine_pct, _ = s.sample(11.0)
+        self.assertAlmostEqual(engine_pct["rcs"], 50.0)
+
+    def test_first_sample_is_none_percent(self):
+        s = self._src(FakeOpener())
+        engine_pct, _ = s.sample(10.0)
+        self.assertEqual(set(engine_pct.values()), {None})
+
+    def test_missing_pmu_dir_is_reported(self):
+        s = xpu_top.PmuSource("0000:99:00.0", root=self.root, opener=FakeOpener())
+        self.assertFalse(s.available)
+        self.assertEqual(s.reason, "pmu-missing")
+
+    def test_pmu_config_layout(self):
+        self.assertEqual(xpu_top.pmu_config(0x02, 1, 0), 0x02 | (1 << 20))
+
+    def test_c6_util_is_complement_of_idle(self):
+        self.assertAlmostEqual(xpu_top.c6_util_pct(96.0), 4.0)
+        self.assertIsNone(xpu_top.c6_util_pct(None))
+
+    def test_perf_attr_is_full_size(self):
+        self.assertEqual(ctypes.sizeof(xpu_top.PerfAttr), 144)
 
 
 if __name__ == "__main__":
