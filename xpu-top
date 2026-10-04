@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""xpu-top — htop-like live monitor for Intel Arc GPUs."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import errno
+import json
+import logging
+import os
+import pwd
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+from collections import deque
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+
+__version__ = "0.1.0"
+
+# engine name -> xe PMU engine_class (measured on this box; other classes ENOENT)
+ENGINE_CLASS = {"rcs": 0, "ccs": 1, "bcs": 4}
+
+
+@dataclass(frozen=True)
+class Temp:
+    label: str                 # "pkg" | "vram" | "mctrl" | "pcie" | "vram_ch_0".."vram_ch_15"
+    celsius: float | None
+    crit: float | None         # degrees C, from temp*_crit / 1000
+    emergency: float | None    # degrees C, from temp*_emergency / 1000
+    advisory_max: float | None = None   # pkg only: temp2_max (60 C), advisory, never a limit
+
+
+@dataclass(frozen=True)
+class Clocks:
+    act_mhz: int | None
+    req_mhz: int | None
+    min_mhz: int | None
+    max_mhz: int | None
+    rpn_mhz: int | None
+    rp0_mhz: int | None
+
+
+@dataclass(frozen=True)
+class ProcSample:
+    pid: int
+    user: str
+    command: str
+    card: str                  # "GPU0" | "GPU1"
+    vram_bytes: int
+    engine_pct: dict[str, float]   # {"rcs": 0.0, "ccs": 99.8, "bcs": 0.1}
+    share_pct: float | None
+
+
+@dataclass(frozen=True)
+class GpuSample:
+    index: int
+    name: str
+    bdf: str
+    tile: int
+    watts: float | None
+    pl1_watts: float | None
+    pl2_watts: float | None
+    util_pct: float | None
+    util_source: str           # "pmu" | "c6" | "none"
+    engine_pct: dict[str, float]
+    temps: tuple[Temp, ...]
+    clocks: Clocks
+    throttle_reasons: tuple[str, ...]
+    fan_rpm: int | None
+    vram_used_bytes: int | None
+    vram_total_bytes: int | None
+    vram_source: str           # "fdinfo-visible" | "xpu-smi" | "unavailable"
+    c6_idle_pct: float | None
+    online: bool
+    error: str | None
+
+
+@dataclass(frozen=True)
+class CostInfo:
+    tick_ms: float
+    rss_kib: int
+    cpu_pct: float
+    ticks: int
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    taken_at: float
+    wall: str
+    gpus: tuple[GpuSample, ...]
+    procs: tuple[ProcSample, ...]
+    degraded: tuple[str, ...]
+
+
+class RateMeter:
+    """Per-second rate from consecutive readings of a monotonic counter."""
+
+    def __init__(self) -> None:
+        self._prev: float | None = None
+        self._t: float | None = None
+
+    def update(self, value: float | int | None, t: float) -> float | None:
+        if value is None or value < 0:
+            return None
+        prev, pt = self._prev, self._t
+        self._prev, self._t = float(value), t
+        if prev is None or pt is None:
+            return None
+        dt = t - pt
+        if dt <= 0:
+            return None
+        return (float(value) - prev) / dt
+
+
+class RatioMeter:
+    """Percentage from the deltas of a numerator and a denominator counter."""
+
+    def __init__(self) -> None:
+        self._num: float | None = None
+        self._den: float | None = None
+        self._t: float | None = None
+
+    def update(self, num: float | int | None, den: float | int | None, t: float) -> float | None:
+        if num is None or den is None:
+            return None
+        prev_num, prev_den, pt = self._num, self._den, self._t
+        self._num, self._den, self._t = float(num), float(den), t
+        if prev_num is None or prev_den is None or pt is None:
+            return None
+        dnum = float(num) - prev_num
+        dden = float(den) - prev_den
+        if dden <= 0:
+            return None
+        return 100.0 * dnum / dden
