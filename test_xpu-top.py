@@ -260,5 +260,118 @@ class TestPmuSource(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(xpu_top.PerfAttr), 144)
 
 
+def drm_fdinfo(client_id="7351", pdev="0000:05:00.0", vram=30392936, rcs=100, total_rcs=1000,
+              ccs=0, bcs=0):
+    return (f"pos:\t0\nflags:\t02100002\ndrm-driver:\txe\n"
+            f"drm-client-id:\t{client_id}\ndrm-pdev:\t{pdev}\n"
+            f"drm-resident-vram:\t{vram}\n"
+            f"drm-cycles-rcs:\t{rcs}\ndrm-total-cycles-rcs:\t{total_rcs}\n"
+            f"drm-cycles-ccs:\t{ccs}\ndrm-total-cycles-ccs:\t{total_rcs}\n"
+            f"drm-cycles-bcs:\t{bcs}\ndrm-total-cycles-bcs:\t{total_rcs}\n")
+
+
+class FakeProcTestCase(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.proc = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.src = xpu_top.FdinfoSource(proc_root=self.proc, rescan_every=10)
+
+    def add_drm_proc(self, pid, fds):
+        d = self.proc / str(pid)
+        (d / "fdinfo").mkdir(parents=True, exist_ok=True)
+        (d / "fd").mkdir(parents=True, exist_ok=True)
+        for fd, text in fds.items():
+            (d / "fdinfo" / str(fd)).write_text(text)
+            os.symlink(f"/dev/dri/renderD{128 + fd}", d / "fd" / str(fd))
+
+    def add_plain_proc(self, pid):
+        d = self.proc / str(pid)
+        (d / "fdinfo").mkdir(parents=True, exist_ok=True)
+        (d / "fd").mkdir(parents=True, exist_ok=True)
+        (d / "fdinfo" / "3").write_text("pos:\t0\nflags:\t02100002\n")
+        os.symlink("/dev/null", d / "fd" / "3")
+
+    def seed(self):
+        self.add_drm_proc(141102, {13: drm_fdinfo(), 16: drm_fdinfo()})
+        self.add_drm_proc(142620, {13: drm_fdinfo(client_id="9001", pdev="0000:09:00.0",
+                                                   vram=20000000)})
+        self.add_plain_proc(999)
+
+    CARDS = {"0000:05:00.0": "GPU0", "0000:09:00.0": "GPU1"}
+
+
+class TestFdinfoSource(FakeProcTestCase):
+    def test_duplicate_client_id_counted_once(self):
+        self.seed()
+        scan = self.src.scan(10.0, self.CARDS, ())
+        self.assertEqual(scan.vram_by_card["GPU0"], 30392936 * 1024)
+        gpu0 = [p for p in scan.procs if p.card == "GPU0"]
+        self.assertEqual(len(gpu0), 1)
+        self.assertEqual(gpu0[0].vram_bytes, 30392936 * 1024)
+
+    def test_non_drm_fdinfo_ignored(self):
+        self.seed()
+        scan = self.src.scan(10.0, self.CARDS, ())
+        self.assertNotIn(999, [p.pid for p in scan.procs])
+
+    def test_steady_tick_does_not_rescan(self):
+        self.seed()
+        self.assertTrue(self.src.scan(10.0, self.CARDS, ()).rescan_performed)
+        self.assertFalse(self.src.scan(11.0, self.CARDS, ()).rescan_performed)
+
+    def test_new_pid_forces_rescan(self):
+        self.seed()
+        self.src.scan(10.0, self.CARDS, ())
+        self.add_drm_proc(150000, {13: drm_fdinfo(client_id="7000", pdev="0000:05:00.0",
+                                                  vram=1000)})
+        self.assertTrue(self.src.scan(11.0, self.CARDS, ()).rescan_performed)
+
+    def test_exited_process_does_not_break_next_delta(self):
+        self.seed()
+        first = self.src.scan(10.0, self.CARDS, ())
+        import shutil
+        shutil.rmtree(self.proc / "141102")
+        second = self.src.scan(11.0, self.CARDS, first.clients)
+        self.assertNotIn(141102, [p.pid for p in second.procs])
+        self.assertEqual(second.vram_by_card["GPU0"], 0)
+        for p in second.procs:
+            for v in p.engine_pct.values():
+                self.assertTrue(v is None or v >= 0, f"negative engine pct: {v}")
+
+    def test_zero_cycle_delta_reports_zero_percent(self):
+        self.seed()
+        first = self.src.scan(10.0, self.CARDS, ())
+        second = self.src.scan(11.0, self.CARDS, first.clients)
+        gpu1 = [p for p in second.procs if p.card == "GPU1"]
+        self.assertEqual(gpu1[0].engine_pct["rcs"], 0.0)
+
+    def test_engine_share_is_percent_of_total_cycles(self):
+        self.seed()
+        first = self.src.scan(10.0, self.CARDS, ())
+        d = self.proc / "142620" / "fdinfo" / "13"
+        d.write_text(drm_fdinfo(client_id="9001", pdev="0000:09:00.0", vram=20000000,
+                                rcs=50, total_rcs=2000))
+        second = self.src.scan(11.0, self.CARDS, first.clients)
+        gpu1 = [p for p in second.procs if p.card == "GPU1"]
+        self.assertAlmostEqual(gpu1[0].engine_pct["rcs"], 5.0)
+        self.assertAlmostEqual(gpu1[0].share_pct, 5.0)
+
+    def test_partial_visibility_is_labelled_not_hidden(self):
+        self.seed()
+        self.add_drm_proc(150000, {13: drm_fdinfo(client_id="7000", pdev="0000:05:00.0",
+                                                  vram=1000)})
+        (self.proc / "150000").chmod(0o000)
+        self.addCleanup(lambda: (self.proc / "150000").chmod(0o755))
+        scan = self.src.scan(10.0, self.CARDS, ())
+        self.assertEqual([p.pid for p in scan.procs].count(150000), 0)
+        self.assertEqual(scan.vram_by_card["GPU0"], 30392936 * 1024)
+
+    def test_parse_fdinfo_rejects_non_drm(self):
+        self.assertIsNone(xpu_top.parse_fdinfo("pos:\t0\n"))
+        self.assertEqual(xpu_top.parse_fdinfo(drm_fdinfo())["drm-client-id"], "7351")
+
+
 if __name__ == "__main__":
     unittest.main()

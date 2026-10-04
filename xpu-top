@@ -20,7 +20,7 @@ import termios
 import time
 import tty
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -124,10 +124,13 @@ class RateMeter:
 class RatioMeter:
     """Percentage from the deltas of a numerator and a denominator counter."""
 
-    def __init__(self) -> None:
+    def __init__(self, zero_den_is_zero: bool = False) -> None:
         self._num: float | None = None
         self._den: float | None = None
         self._t: float | None = None
+        # per-process engine share: no total-cycle progress means "not
+        # scheduled", which is 0 %, not "unknown"
+        self._zero_den_is_zero = zero_den_is_zero
 
     def update(self, num: float | int | None, den: float | int | None, t: float) -> float | None:
         if num is None or den is None:
@@ -139,7 +142,7 @@ class RatioMeter:
         dnum = float(num) - prev_num
         dden = float(den) - prev_den
         if dden <= 0:
-            return None
+            return 0.0 if self._zero_den_is_zero else None
         return 100.0 * dnum / dden
 
 
@@ -484,3 +487,148 @@ class PmuSource:
 def c6_util_pct(c6_idle_pct: float | None) -> float | None:
     """Utilization implied by GT C6 idle residency."""
     return None if c6_idle_pct is None else 100.0 - c6_idle_pct
+
+
+@dataclass(frozen=True)
+class ClientState:
+    pid: int
+    fd: int
+    client_id: str
+    pdev: str
+    vram_bytes: int
+    cycles: dict[str, int]
+    totals: dict[str, int] = dataclass_field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProcScan:
+    procs: tuple[ProcSample, ...]
+    clients: tuple[ClientState, ...]
+    vram_by_card: dict[str, int]
+    rescan_performed: bool
+
+
+def parse_fdinfo(text: str) -> dict[str, str] | None:
+    """Return the drm-* accounting keys of an fdinfo blob, or None if not a DRM client."""
+    fields = {}
+    for line in text.splitlines():
+        if not line.startswith("drm-"):
+            continue
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip()
+    return fields if "drm-client-id" in fields else None
+
+
+class FdinfoSource:
+    """Per-process VRAM and engine share from /proc/<pid>/fdinfo.
+
+    Discovery (a readlink sweep of every fd, ~5 ms as root) is amortized; the
+    fdinfo contents of the known client slots are re-read every tick, which is
+    cheap because a slot is one small file per DRM client.
+    """
+
+    ENGINES = ("rcs", "ccs", "bcs")
+
+    def __init__(self, proc_root: Path = Path("/proc"), rescan_every: int = 10) -> None:
+        self.proc_root = Path(proc_root)
+        self.rescan_every = max(1, rescan_every)
+        self._slots: list[tuple[int, int, str]] = []   # (pid, fd, client_id)
+        self._pids: frozenset[str] = frozenset()
+        self._ticks = 0
+        self._meters: dict[tuple[str, str], RatioMeter] = {}
+
+    # -- discovery -----------------------------------------------------
+    def _current_pids(self) -> frozenset[str]:
+        try:
+            return frozenset(p for p in os.listdir(self.proc_root) if p.isdigit())
+        except OSError:
+            return frozenset()
+
+    def _rescan(self) -> None:
+        """Rediscover DRM client slots; one client counted once across its fds."""
+        seen: set[tuple[str, str]] = set()
+        slots: list[tuple[int, int, str]] = []
+        for pid in sorted(self._current_pids()):
+            fd_dir = self.proc_root / pid / "fd"
+            try:
+                fds = os.listdir(fd_dir)
+            except OSError:      # process gone, or not ours to read
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(fd_dir / fd)
+                except OSError:
+                    continue
+                if not target.startswith("/dev/dri/"):
+                    continue
+                text = read_text(self.proc_root / pid / "fdinfo" / fd)
+                fields = parse_fdinfo(text) if text else None
+                if not fields:
+                    continue
+                key = (fields.get("drm-pdev", ""), fields["drm-client-id"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                slots.append((int(pid), int(fd), key[1]))
+        self._slots = slots
+        self._pids = self._current_pids()
+
+    # -- sampling ------------------------------------------------------
+    def _read_client(self, pid: int, fd: int, client_id: str) -> ClientState | None:
+        text = read_text(self.proc_root / str(pid) / "fdinfo" / str(fd))
+        fields = parse_fdinfo(text) if text else None
+        if not fields or fields.get("drm-client-id") != client_id:
+            return None        # fd closed or reassigned since discovery
+        return ClientState(
+            pid=pid, fd=fd, client_id=client_id, pdev=fields.get("drm-pdev", ""),
+            vram_bytes=int(fields.get("drm-resident-vram", "0")) * 1024,
+            cycles={e: int(fields.get(f"drm-cycles-{e}", "0")) for e in self.ENGINES},
+            totals={e: int(fields.get(f"drm-total-cycles-{e}", "0")) for e in self.ENGINES},
+        )
+
+    def scan(self, t: float, cards: dict[str, str], prev: tuple[ClientState, ...]) -> ProcScan:
+        self._ticks += 1
+        pids = self._current_pids()
+        rescan = (not self._slots or pids != self._pids
+                  or self._ticks % self.rescan_every == 1)
+        if rescan:
+            self._rescan()
+
+        clients = [c for c in (self._read_client(pid, fd, cid) for pid, fd, cid in self._slots)
+                   if c is not None]
+        procs: list[ProcSample] = []
+        vram_by_card: dict[str, int] = {label: 0 for label in cards.values()}
+        for client in clients:
+            card = cards.get(client.pdev)
+            if card is None:
+                continue
+            vram_by_card[card] += client.vram_bytes
+            engine_pct: dict[str, float | None] = {}
+            for engine in self.ENGINES:
+                meter = self._meters.setdefault((client.pdev, client.client_id),
+                                                RatioMeter(zero_den_is_zero=True))
+                engine_pct[engine] = meter.update(client.cycles[engine],
+                                                  client.totals[engine], t)
+            known = [v for v in engine_pct.values() if v is not None]
+            procs.append(ProcSample(
+                pid=client.pid, user=self._user(client.pid),
+                command=self._command(client.pid), card=card,
+                vram_bytes=client.vram_bytes, engine_pct=engine_pct,
+                share_pct=max(known) if known else None,
+            ))
+        procs.sort(key=lambda s: (-(s.share_pct or 0.0), -s.vram_bytes, s.pid))
+        return ProcScan(tuple(procs), tuple(clients), vram_by_card, rescan)
+
+    def _user(self, pid: int) -> str:
+        status = read_text(self.proc_root / str(pid) / "status") or ""
+        m = re.search(r"^Uid:\s+(\d+)", status, re.M)
+        if not m:
+            return "?"
+        try:
+            return pwd.getpwuid(int(m.group(1))).pw_name
+        except KeyError:
+            return str(m.group(1))
+
+    def _command(self, pid: int) -> str:
+        raw = read_text(self.proc_root / str(pid) / "cmdline") or ""
+        return raw.replace("\0", " ").strip()[:24] or "?"
