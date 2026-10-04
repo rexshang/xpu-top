@@ -1220,4 +1220,166 @@ def main(argv=None) -> int:
     want_tui = not args.watch and tty_ok and not args.ascii
     if args.watch or not tty_ok or args.ascii or not want_tui:
         return WatchRenderer(sampler, style, log).run()
-    return TuiRenderer(sampler, style, args.interval).run()  # Task 8
+    return TuiRenderer(sampler, style, args.interval).run()
+
+
+class TuiState:
+    def __init__(self, interval: float = 1.0) -> None:
+        self.paused = False
+        self.interval = interval
+        self.sort_key = "power"
+        self.pinned: int | None = None
+        self.theme = 0
+        self.dirty = True
+
+
+SORT_KEYS = ("power", "util", "temp", "share")
+
+
+def handle_key(key: str, state: TuiState) -> str:
+    """Map a keystroke to an action, mutating state; "" means no-op."""
+    if key == "q":
+        return "quit"
+    if key == "p":
+        state.paused = not state.paused
+        state.dirty = True
+        return "pause"
+    if key == "s":
+        state.sort_key = SORT_KEYS[(SORT_KEYS.index(state.sort_key) + 1) % len(SORT_KEYS)]
+        state.dirty = True
+        return "sort"
+    if key == "T":
+        state.theme = (state.theme + 1) % 2
+        state.dirty = True
+        return "theme"
+    if key in ("+", "="):
+        state.interval = min(10.0, round(state.interval + 0.2, 2))
+        state.dirty = True
+        return "interval+"
+    if key == "-":
+        state.interval = max(0.2, round(state.interval - 0.2, 2))
+        state.dirty = True
+        return "interval-"
+    if key == "1":
+        state.pinned = None if state.pinned == 0 else 0
+        state.dirty = True
+        return "pin0"
+    if key == "2":
+        state.pinned = None if state.pinned == 1 else 1
+        state.dirty = True
+        return "pin1"
+    if key == "0":
+        state.pinned = None
+        state.dirty = True
+        return "pin0"
+    if key == "r":
+        state.dirty = True
+        return "reset"
+    if key == "w":
+        return "watch"
+    if key == "j":
+        return "json"
+    return ""
+
+
+ALT_ON, ALT_OFF = "\x1b[?1049h", "\x1b[?1049l"
+HIDE_CURSOR, SHOW_CURSOR = "\x1b[?25l", "\x1b[?25h"
+HOME, CLEAR_LINE = "\x1b[H", "\x1b[K"
+
+
+class TuiRenderer:
+    def __init__(self, sampler: Sampler, style: Style, interval: float = 1.0,
+                 sort_key: str = "power", out=None, inp=None,
+                 max_frames: int | None = None) -> None:
+        self.sampler = sampler
+        self.style = style
+        self.state = TuiState(interval)
+        self.state.sort_key = sort_key
+        self.out = out or sys.stdout
+        self.inp = inp or sys.stdin
+        self.max_frames = max_frames
+        self.frames = 0
+        self.last_snapshot: Snapshot | None = None
+
+    # -- terminal plumbing --------------------------------------------
+    def _enter(self) -> None:
+        self.out.write(ALT_ON + HIDE_CURSOR)
+        try:
+            self._saved = termios.tcgetattr(self.inp.fileno())
+            tty.setcbreak(self.inp.fileno())
+        except (OSError, termios.error, ValueError):
+            self._saved = None      # not a real tty (tests, cron): render anyway
+
+    def _restore(self) -> None:
+        if getattr(self, "_saved", None) is not None:
+            try:
+                termios.tcsetattr(self.inp.fileno(), termios.TCSADRAIN, self._saved)
+            except (OSError, termios.error, ValueError):
+                pass
+        self.out.write(ALT_OFF + SHOW_CURSOR)
+        try:
+            self.out.flush()
+        except OSError:
+            pass
+
+    def _read_key(self) -> str:
+        try:
+            return self.inp.read(1).decode(errors="replace")
+        except (OSError, ValueError):
+            return ""
+
+    # -- frame loop ----------------------------------------------------
+    def _sorted_gpus(self, snap: Snapshot) -> tuple:
+        gpus = list(snap.gpus)
+        if self.state.pinned is not None:
+            gpus = [g for g in gpus if g.index == self.state.pinned] or gpus
+        key = self.state.sort_key
+        if key == "power":
+            gpus.sort(key=lambda g: -(g.watts or -1.0))
+        elif key == "util":
+            gpus.sort(key=lambda g: -(g.util_pct or -1.0))
+        elif key == "temp":
+            gpus.sort(key=lambda g: -max(
+                (t.celsius or -273.0) for t in g.temps) if g.temps else 0.0)
+        elif key == "share":
+            gpus.sort(key=lambda g: g.index)
+        return tuple(gpus)
+
+    def run(self) -> int:
+        self._enter()
+        try:
+            self.sampler.tick()      # baseline before the first frame
+            while self.max_frames is None or self.frames < self.max_frames:
+                if not self.state.paused:
+                    snap = self.sampler.tick()
+                    self.last_snapshot = snap
+                    self.state.dirty = True
+                if self.state.dirty:
+                    self._draw(snap)
+                    self.state.dirty = False
+                    self.frames += 1
+                key = self._read_key()
+                action = handle_key(key, self.state)
+                if action == "quit":
+                    break
+                if action == "reset":
+                    self.sampler.history.reset_peaks()
+                elif action == "watch":
+                    break
+                elif action == "json" and self.last_snapshot is not None:
+                    print(to_json(self.last_snapshot), file=sys.stderr)
+                time.sleep(self.state.interval if not self.state.paused else 0.05)
+        except BaseException:
+            self._restore()
+            raise
+        self._restore()
+        return 0
+
+    def _draw(self, snap: Snapshot) -> None:
+        width = shutil.get_terminal_size((100, 24)).columns
+        ordered = replace(snap, gpus=self._sorted_gpus(snap))
+        lines = render_once(ordered, self.sampler.history, None, width, self.style).splitlines()
+        self.out.write(HOME)
+        for line in lines:
+            self.out.write(line[:width] + CLEAR_LINE + "\n")
+        self.out.flush()

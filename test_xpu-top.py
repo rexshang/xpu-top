@@ -774,5 +774,123 @@ class TestMain(unittest.TestCase):
             self.assertIn(flag, buf.getvalue())
 
 
+class FakeSampler:
+    def __init__(self, snapshots):
+        self.snapshots = list(snapshots)
+        self.history = xpu_top.History()
+        self.watcher = xpu_top.ThresholdWatcher()
+        self.interval = 0.01
+        self.calls = 0
+
+    def tick(self):
+        self.calls += 1
+        snap = self.snapshots[min(self.calls - 1, len(self.snapshots) - 1)]
+        self.history.push(snap)
+        return snap
+
+
+class FakeStdin:
+    def __init__(self, keys=()):
+        self.keys = list(keys)
+        self.isatty = lambda: True
+
+    def fileno(self):
+        raise OSError("no fileno in test")
+
+    def read(self, n):
+        return self.keys.pop(0).encode() if self.keys else b""
+
+
+class TestHandleKey(unittest.TestCase):
+    def test_q_quits(self):
+        self.assertEqual(xpu_top.handle_key("q", xpu_top.TuiState()), "quit")
+
+    def test_p_toggles_pause(self):
+        st = xpu_top.TuiState()
+        self.assertEqual(xpu_top.handle_key("p", st), "pause")
+        self.assertTrue(st.paused)
+        xpu_top.handle_key("p", st)
+        self.assertFalse(st.paused)
+
+    def test_plus_minus_change_interval_within_bounds(self):
+        st = xpu_top.TuiState()
+        st.interval = 1.0
+        xpu_top.handle_key("+", st)
+        self.assertGreater(st.interval, 1.0)
+        for _ in range(30):
+            xpu_top.handle_key("-", st)
+        self.assertAlmostEqual(st.interval, 0.2)
+        for _ in range(60):
+            xpu_top.handle_key("+", st)
+        self.assertLessEqual(st.interval, 10.0)
+
+    def test_digits_pin_cards(self):
+        st = xpu_top.TuiState()
+        self.assertEqual(xpu_top.handle_key("1", st), "pin0")
+        self.assertEqual(st.pinned, 0)
+        self.assertEqual(xpu_top.handle_key("2", st), "pin1")
+        self.assertEqual(st.pinned, 1)
+        xpu_top.handle_key("0", st)
+        self.assertIsNone(st.pinned)
+
+    def test_sort_cycles_keys(self):
+        st = xpu_top.TuiState()
+        st.sort_key = "power"
+        xpu_top.handle_key("s", st)
+        self.assertEqual(st.sort_key, "util")
+        xpu_top.handle_key("s", st)
+        self.assertEqual(st.sort_key, "temp")
+
+    def test_r_resets_peaks_and_marks_dirty(self):
+        st = xpu_top.TuiState()
+        st.dirty = False
+        self.assertEqual(xpu_top.handle_key("r", st), "reset")
+        self.assertTrue(st.dirty)
+
+    def test_unknown_key_is_noop(self):
+        st = xpu_top.TuiState()
+        self.assertEqual(xpu_top.handle_key("z", st), "")
+        self.assertAlmostEqual(st.interval, 1.0)
+
+
+class TestTuiRenderer(unittest.TestCase):
+    def _snap(self, online=True, error=None):
+        gpu = sample_gpu(online=online, error=error)
+        return xpu_top.Snapshot(1.0, "w", (gpu,), (), ())
+
+    def test_card_vanishing_marks_panel_offline(self):
+        import io
+        out = io.StringIO()
+        r = xpu_top.TuiRenderer(FakeSampler([self._snap(), self._snap(False, "ENOENT")]),
+                                xpu_top.Style(False, True), 0.01, out=out,
+                                inp=FakeStdin(["q"]), max_frames=2)
+        r.run()
+        self.assertIn("OFFLINE:ENOENT", out.getvalue())
+
+    def test_teardown_restores_terminal_even_on_exception(self):
+        import io
+
+        class Boom(FakeSampler):
+            def tick(self):
+                raise RuntimeError("boom")
+        out = io.StringIO()
+        r = xpu_top.TuiRenderer(Boom([self._snap()]), xpu_top.Style(False, True), 0.01,
+                                out=out, inp=FakeStdin([]))
+        with self.assertRaises(RuntimeError):
+            r.run()
+        written = out.getvalue()
+        self.assertIn("\x1b[?1049l", written)     # leave alt screen
+        self.assertIn("\x1b[?25h", written)       # show cursor
+
+    def test_pause_stops_sampling(self):
+        import io
+        sampler = FakeSampler([self._snap()])
+        out = io.StringIO()
+        r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
+                                inp=FakeStdin(["p", "q"]), max_frames=3)
+        r.run()
+        self.assertLessEqual(sampler.calls, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
