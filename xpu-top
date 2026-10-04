@@ -141,3 +141,212 @@ class RatioMeter:
         if dden <= 0:
             return None
         return 100.0 * dnum / dden
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def read_int(path: Path) -> int | None:
+    text = read_text(path)
+    if text is None:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+class CardMeters:
+    """Per-card delta state owned by the Sampler."""
+
+    def __init__(self) -> None:
+        self.energy = RateMeter()
+        self.util = RatioMeter()
+        self.c6 = RateMeter()
+
+
+class SysfsSource:
+    def __init__(self, root: Path = Path("/sys/class/drm"), tile: str = "tile0") -> None:
+        self.root = Path(root)
+        self.tile = tile
+        self._fds: dict[tuple[int, str], int] = {}
+        self._hwmon: dict[int, Path] = {}
+        self._names: dict[int, str] = {}
+
+    # -- discovery -----------------------------------------------------
+    def indices(self) -> list[int]:
+        found = []
+        for card in sorted(self.root.glob("card*")):
+            if not (card / "device" / "hwmon").is_dir():
+                continue
+            m = re.fullmatch(r"card(\d+)", card.name)
+            if m:
+                found.append(int(m.group(1)))
+        return sorted(found)
+
+    def hwmon_dir(self, index: int) -> Path:
+        cached = self._hwmon.get(index)
+        if cached is not None and cached.is_dir():
+            return cached
+        self._hwmon.pop(index, None)
+        matches = sorted((self.root / f"card{index}" / "device" / "hwmon").glob("hwmon*"))
+        if not matches:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT),
+                                    f"card{index} hwmon")
+        hw = matches[0]
+        if not hw.is_dir():  # card removed since discovery
+            self._hwmon.pop(index, None)
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(hw))
+        self._hwmon[index] = hw
+        return hw
+
+    # -- retained-fd reads ---------------------------------------------
+    def _read(self, index: int, key: str, path: Path) -> str | None:
+        """Read through a retained fd, re-opening if the file behind it changed.
+
+        A cached descriptor keeps working after its file is unlinked or
+        rewritten, which would show the monitor stale numbers after a driver
+        reload; stat/fstat on every read keeps that honest for ~20 us/tick.
+        """
+        fd = self._fds.get((index, key))
+        try:
+            if fd is not None:
+                st = os.stat(path)
+                fst = os.fstat(fd)
+                if (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
+                    os.close(fd)
+                    self._fds.pop((index, key), None)
+                    fd = None
+            if fd is None:
+                fd = os.open(path, os.O_RDONLY)
+                self._fds[(index, key)] = fd
+            else:
+                os.lseek(fd, 0, os.SEEK_SET)
+            return os.read(fd, 64).decode(errors="replace").strip()
+        except OSError:
+            # file vanished (driver reload) or was never there: drop the cache
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                self._fds.pop((index, key), None)
+            return None
+
+    def _int(self, index: int, key: str, path: Path) -> int | None:
+        text = self._read(index, key, path)
+        if text is None:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+
+    def _millis(self, index: int, key: str, path: Path) -> float | None:
+        raw = self._int(index, key, path)
+        return None if raw is None else raw / 1000.0
+
+    # -- sampling ------------------------------------------------------
+    def sample(self, index: int, meters: CardMeters, t: float) -> GpuSample:
+        try:
+            hw = self.hwmon_dir(index)
+        except (FileNotFoundError, OSError) as exc:
+            return self._offline(index, meters, t, exc)
+
+        energy = self._int(index, "energy1", hw / "energy1_input")
+        watts = meters.energy.update(energy, t)
+        if watts is not None:
+            watts /= 1e6  # uJ/s -> W
+
+        c6_raw = self._int(index, "c6", self.root / f"card{index}" / "device" / self.tile
+                           / "gt0" / "gtidle" / "gt0" / "idle_residency_ms")
+        c6_rate = meters.c6.update(c6_raw, t)
+        c6_idle_pct = None if c6_rate is None else c6_rate * 100.0 / 1000.0
+
+        pl1 = self._int(index, "power1_cap", hw / "power1_cap")
+        pl2 = self._int(index, "power1_crit", hw / "power1_crit")
+
+        freq = self.root / f"card{index}" / "device" / self.tile / "gt0" / "freq0"
+        clocks = Clocks(
+            act_mhz=self._int(index, "act_freq", freq / "act_freq"),
+            req_mhz=self._int(index, "cur_freq", freq / "cur_freq"),
+            min_mhz=self._int(index, "min_freq", freq / "min_freq"),
+            max_mhz=self._int(index, "max_freq", freq / "max_freq"),
+            rpn_mhz=self._int(index, "rpn_freq", freq / "rpn_freq"),
+            rp0_mhz=self._int(index, "rp0_freq", freq / "rp0_freq"),
+        )
+
+        raw_reasons = self._read(index, "throttle_reasons", freq / "throttle" / "reasons")
+        reasons = tuple(r for r in (
+            s.removeprefix("reason_").strip()
+            for s in (raw_reasons or "").split(",")
+        ) if r and r != "none")
+
+        return GpuSample(
+            index=index,
+            name=self._name(index),
+            bdf=self._bdf(index),
+            tile=0,
+            watts=watts,
+            pl1_watts=None if pl1 is None else pl1 / 1e6,
+            pl2_watts=None if pl2 is None else pl2 / 1e6,
+            util_pct=None,
+            util_source="none",
+            engine_pct={},
+            temps=self._temps(index, hw),
+            clocks=clocks,
+            throttle_reasons=reasons,
+            fan_rpm=self._int(index, "fan1", hw / "fan1_input"),
+            vram_used_bytes=None,
+            vram_total_bytes=None,
+            vram_source="unavailable",
+            c6_idle_pct=c6_idle_pct,
+            online=True,
+            error=None,
+        )
+
+    def _offline(self, index: int, meters: CardMeters, t: float, exc: Exception) -> GpuSample:
+        code = errno.errorcode.get(getattr(exc, "errno", None) or 0, type(exc).__name__)
+        return GpuSample(
+            index=index, name=f"GPU{index}", bdf=self._bdf(index) or f"card{index}", tile=0,
+            watts=None, pl1_watts=None, pl2_watts=None, util_pct=None, util_source="none",
+            engine_pct={}, temps=(), clocks=Clocks(None, None, None, None, None, None),
+            throttle_reasons=(), fan_rpm=None, vram_used_bytes=None, vram_total_bytes=None,
+            vram_source="unavailable", c6_idle_pct=None, online=False, error=code,
+        )
+
+    def _name(self, index: int) -> str:
+        cached = self._names.get(index)
+        if cached is not None:
+            return cached
+        name = "Intel GPU"
+        uevent = self.root / f"card{index}" / "device" / "uevent"
+        if read_text(uevent) and "DRIVER=xe" in read_text(uevent):
+            name = "Intel Arc GPU (xe)"
+        self._names[index] = name
+        return name
+
+    def _bdf(self, index: int) -> str | None:
+        link = self.root / f"card{index}" / "device"
+        try:
+            return os.path.basename(os.path.realpath(link))
+        except OSError:
+            return None
+
+    def _temps(self, index: int, hw: Path) -> tuple[Temp, ...]:
+        out = []
+        for n in range(2, 22):
+            label = self._read(index, f"temp{n}_label", hw / f"temp{n}_label") or f"temp{n}"
+            out.append(Temp(
+                label=label,
+                celsius=self._millis(index, f"temp{n}_input", hw / f"temp{n}_input"),
+                crit=self._millis(index, f"temp{n}_crit", hw / f"temp{n}_crit"),
+                emergency=self._millis(index, f"temp{n}_emergency", hw / f"temp{n}_emergency"),
+                advisory_max=self._millis(index, f"temp{n}_max", hw / f"temp{n}_max"),
+            ))
+        return tuple(out)

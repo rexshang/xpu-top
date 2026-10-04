@@ -52,5 +52,124 @@ class TestRatioMeter(unittest.TestCase):
         self.assertIsNone(r.update(0, 0, 11.0))
 
 
+def build_fake_sysfs(root: pathlib.Path, cards=(0, 1)):
+    """Mirror the real /sys/class/drm layout for the B70 cards."""
+    hw_values = {
+        2: ("pkg", 43000, 100000, 125000, 60000),
+        3: ("vram", 44000, 105000, 120000, None),
+        4: ("mctrl", 33000, 100000, 125000, None),
+        5: ("pcie", 44000, 100000, 125000, None),
+    }
+    for idx in cards:
+        card = root / f"card{idx}"
+        dev = card / "device"
+        dev.mkdir(parents=True, exist_ok=True)
+        (dev / "hwmon" / f"hwmon{idx}").mkdir(parents=True, exist_ok=True)
+        hw = dev / "hwmon" / f"hwmon{idx}"
+        for n, (label, val, crit, emerg, adv) in hw_values.items():
+            (hw / f"temp{n}_input").write_text(f"{val}\n")
+            (hw / f"temp{n}_label").write_text(f"{label}\n")
+            (hw / f"temp{n}_crit").write_text(f"{crit}\n")
+            (hw / f"temp{n}_emergency").write_text(f"{emerg}\n")
+            if adv is not None:
+                (hw / f"temp{n}_max").write_text(f"{adv}\n")
+        for ch in range(16):
+            n = 6 + ch
+            (hw / f"temp{n}_input").write_text(f"{36000 + ch * 800}\n")
+            (hw / f"temp{n}_label").write_text(f"vram_ch_{ch}\n")
+            (hw / f"temp{n}_crit").write_text("105000\n")
+            (hw / f"temp{n}_emergency").write_text("120000\n")
+        (hw / "fan1_input").write_text("673\n")
+        (hw / "energy1_input").write_text("1000000\n")
+        (hw / "power1_cap").write_text("230000000\n")
+        (hw / "power1_crit").write_text("460000000\n")
+        freq = dev / "tile0" / "gt0" / "freq0"
+        freq.mkdir(parents=True, exist_ok=True)
+        for name, v in (("act_freq", 2800), ("cur_freq", 2800), ("min_freq", 400),
+                        ("max_freq", 2800), ("rpn_freq", 400), ("rp0_freq", 2800)):
+            (freq / name).write_text(f"{v}\n")
+        (freq / "throttle").mkdir(exist_ok=True)
+        (freq / "throttle" / "reasons").write_text("none\n")
+        idle = dev / "tile0" / "gt0" / "gtidle" / "gt0"
+        idle.mkdir(parents=True, exist_ok=True)
+        (idle / "idle_residency_ms").write_text("1000\n")
+
+
+class FakeSysfsTestCase(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name)
+        build_fake_sysfs(self.root)
+        self.addCleanup(self._tmp.cleanup)
+
+
+class TestSysfsSource(FakeSysfsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.src = xpu_top.SysfsSource(root=self.root)
+        self.meters = xpu_top.CardMeters()
+
+    def test_sample_reads_pkg_vram_mctrl_pcie_and_advisory(self):
+        self.src.sample(0, self.meters, 10.0)
+        temps = {t.label: t for t in self.src.sample(0, self.meters, 11.0).temps}
+        self.assertAlmostEqual(temps["pkg"].celsius, 43.0)
+        self.assertAlmostEqual(temps["pkg"].advisory_max, 60.0)
+        self.assertAlmostEqual(temps["pkg"].crit, 100.0)
+        self.assertAlmostEqual(temps["pkg"].emergency, 125.0)
+        self.assertAlmostEqual(temps["vram"].celsius, 44.0)
+        self.assertAlmostEqual(temps["vram"].crit, 105.0)
+        self.assertAlmostEqual(temps["mctrl"].celsius, 33.0)
+        self.assertAlmostEqual(temps["pcie"].celsius, 44.0)
+        self.assertIsNone(temps["mctrl"].advisory_max)
+
+    def test_energy_delta_gives_watts(self):
+        hw = self.root / "card0" / "device" / "hwmon" / "hwmon0"
+        self.src.sample(0, self.meters, 10.0)
+        (hw / "energy1_input").write_text("3600000\n")
+        gpu = self.src.sample(0, self.meters, 11.0)
+        self.assertAlmostEqual(gpu.watts, 2.6, places=6)
+        self.assertAlmostEqual(gpu.pl1_watts, 230.0)
+        self.assertAlmostEqual(gpu.pl2_watts, 460.0)
+
+    def test_first_tick_has_none_watts(self):
+        self.assertIsNone(self.src.sample(0, self.meters, 10.0).watts)
+
+    def test_vanished_temp_file_yields_none_not_crash(self):
+        hw = self.root / "card0" / "device" / "hwmon" / "hwmon0"
+        self.src.sample(0, self.meters, 10.0)
+        (hw / "temp3_input").unlink()
+        temps = {t.label: t for t in self.src.sample(0, self.meters, 11.0).temps}
+        self.assertIsNone(temps["vram"].celsius)
+        self.assertAlmostEqual(temps["pkg"].celsius, 43.0)
+
+    def test_missing_card_yields_offline_panel(self):
+        import shutil
+        self.src.sample(1, self.meters, 10.0)
+        shutil.rmtree(self.root / "card1")
+        gpu1 = self.src.sample(1, self.meters, 11.0)
+        self.assertFalse(gpu1.online)
+        self.assertEqual(gpu1.error, "ENOENT")
+        self.assertTrue(self.src.sample(0, self.meters, 11.0).online)
+
+    def test_throttle_reasons_reported(self):
+        thr = self.root / "card0" / "device" / "tile0" / "gt0" / "freq0" / "throttle" / "reasons"
+        self.src.sample(0, self.meters, 10.0)
+        thr.write_text("reason_thermal\n")
+        self.assertEqual(self.src.sample(0, self.meters, 11.0).throttle_reasons, ("thermal",))
+
+    def test_16_vram_channels_present(self):
+        temps = self.src.sample(0, self.meters, 10.0).temps
+        chans = [t for t in temps if t.label.startswith("vram_ch_")]
+        self.assertEqual(len(chans), 16)
+        self.assertEqual(chans[0].label, "vram_ch_0")
+
+    def test_clocks_and_fan_read(self):
+        gpu = self.src.sample(0, self.meters, 10.0)
+        self.assertEqual(gpu.clocks.req_mhz, 2800)
+        self.assertEqual(gpu.clocks.min_mhz, 400)
+        self.assertEqual(gpu.fan_rpm, 673)
+
+
 if __name__ == "__main__":
     unittest.main()
