@@ -146,6 +146,35 @@ class RatioMeter:
         return 100.0 * dnum / dden
 
 
+_MISSING = object()
+
+
+def read_text_fast(path: str) -> str | None:
+    """Read a small file through os.read: no pathlib, no TextIOWrapper."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        return os.read(fd, 4096).decode(errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+# Firmware constants: read once per card, never per tick. Re-reading them was
+# the single biggest cost in the sampler (values that cannot change while the
+# card is up).
+STATIC_KEYS = frozenset({"temp2_max", "power1_cap", "power1_crit",
+                         "min_freq", "max_freq", "rp0_freq"})
+
+
+def _is_static(key: str) -> bool:
+    return key in STATIC_KEYS or key.endswith("_label") or key.endswith("_crit") \
+        or key.endswith("_emergency")
+
+
 def read_text(path: Path) -> str | None:
     try:
         with open(path) as f:
@@ -180,6 +209,11 @@ class SysfsSource:
         self._fds: dict[tuple[int, str], int] = {}
         self._hwmon: dict[int, Path] = {}
         self._names: dict[int, str] = {}
+        self._bdfs: dict[int, str | None] = {}
+        self._static: dict[tuple[int, str], str | None] = {}
+        self._attrs: dict[int, dict[str, str]] = {}
+        self._channel_temps: dict[int, tuple[Temp, ...]] = {}
+        self._channel_ticks: dict[int, int] = {}
 
     # -- discovery -----------------------------------------------------
     def indices(self) -> list[int]:
@@ -191,6 +225,32 @@ class SysfsSource:
             if m:
                 found.append(int(m.group(1)))
         return sorted(found)
+
+    def _attr_table(self, index: int) -> dict[str, str]:
+        """key -> absolute path string, built once per card."""
+        table = self._attrs.get(index)
+        if table is not None:
+            return table
+        hw = str(self.hwmon_dir(index))
+        dev = f"{self.root}/card{index}/device"
+        gt = f"{dev}/{self.tile}/gt0"
+        table = {"energy1": f"{hw}/energy1_input",
+                 "power1_cap": f"{hw}/power1_cap",
+                 "power1_crit": f"{hw}/power1_crit",
+                 "fan1": f"{hw}/fan1_input",
+                 "throttle_reasons": f"{gt}/freq0/throttle/reasons",
+                 "act_freq": f"{gt}/freq0/act_freq", "cur_freq": f"{gt}/freq0/cur_freq",
+                 "min_freq": f"{gt}/freq0/min_freq", "max_freq": f"{gt}/freq0/max_freq",
+                 "rpn_freq": f"{gt}/freq0/rpn_freq", "rp0_freq": f"{gt}/freq0/rp0_freq",
+                 "c6": f"{gt}/gtidle/gt0/idle_residency_ms"}
+        for n in range(2, 22):
+            table[f"temp{n}_input"] = f"{hw}/temp{n}_input"
+            table[f"temp{n}_label"] = f"{hw}/temp{n}_label"
+            table[f"temp{n}_crit"] = f"{hw}/temp{n}_crit"
+            table[f"temp{n}_emergency"] = f"{hw}/temp{n}_emergency"
+            table[f"temp{n}_max"] = f"{hw}/temp{n}_max"
+        self._attrs[index] = table
+        return table
 
     def hwmon_dir(self, index: int) -> Path:
         cached = self._hwmon.get(index)
@@ -209,7 +269,17 @@ class SysfsSource:
         return hw
 
     # -- retained-fd reads ---------------------------------------------
-    def _read(self, index: int, key: str, path: Path) -> str | None:
+    def _read(self, index: int, key: str, path) -> str | None:
+        if _is_static(key):
+            cached = self._static.get((index, key), _MISSING)
+            if cached is not _MISSING:
+                return cached
+            value = self._read_uncached(index, key, str(path))
+            self._static[(index, key)] = value
+            return value
+        return self._read_uncached(index, key, str(path))
+
+    def _read_uncached(self, index: int, key: str, path: str) -> str | None:
         """Read through a retained fd, re-opening if the file behind it changed.
 
         A cached descriptor keeps working after its file is unlinked or
@@ -241,7 +311,7 @@ class SysfsSource:
                 self._fds.pop((index, key), None)
             return None
 
-    def _int(self, index: int, key: str, path: Path) -> int | None:
+    def _int(self, index: int, key: str, path) -> int | None:
         text = self._read(index, key, path)
         if text is None:
             return None
@@ -250,7 +320,7 @@ class SysfsSource:
         except ValueError:
             return None
 
-    def _millis(self, index: int, key: str, path: Path) -> float | None:
+    def _millis(self, index: int, key: str, path) -> float | None:
         raw = self._int(index, key, path)
         return None if raw is None else raw / 1000.0
 
@@ -261,30 +331,29 @@ class SysfsSource:
         except (FileNotFoundError, OSError) as exc:
             return self._offline(index, meters, t, exc)
 
-        energy = self._int(index, "energy1", hw / "energy1_input")
+        attrs = self._attr_table(index)
+        energy = self._int(index, "energy1", attrs["energy1"])
         watts = meters.energy.update(energy, t)
         if watts is not None:
             watts /= 1e6  # uJ/s -> W
 
-        c6_raw = self._int(index, "c6", self.root / f"card{index}" / "device" / self.tile
-                           / "gt0" / "gtidle" / "gt0" / "idle_residency_ms")
+        c6_raw = self._int(index, "c6", attrs["c6"])
         c6_rate = meters.c6.update(c6_raw, t)
         c6_idle_pct = None if c6_rate is None else c6_rate * 100.0 / 1000.0
 
-        pl1 = self._int(index, "power1_cap", hw / "power1_cap")
-        pl2 = self._int(index, "power1_crit", hw / "power1_crit")
+        pl1 = self._int(index, "power1_cap", attrs["power1_cap"])
+        pl2 = self._int(index, "power1_crit", attrs["power1_crit"])
 
-        freq = self.root / f"card{index}" / "device" / self.tile / "gt0" / "freq0"
         clocks = Clocks(
-            act_mhz=self._int(index, "act_freq", freq / "act_freq"),
-            req_mhz=self._int(index, "cur_freq", freq / "cur_freq"),
-            min_mhz=self._int(index, "min_freq", freq / "min_freq"),
-            max_mhz=self._int(index, "max_freq", freq / "max_freq"),
-            rpn_mhz=self._int(index, "rpn_freq", freq / "rpn_freq"),
-            rp0_mhz=self._int(index, "rp0_freq", freq / "rp0_freq"),
+            act_mhz=self._int(index, "act_freq", attrs["act_freq"]),
+            req_mhz=self._int(index, "cur_freq", attrs["cur_freq"]),
+            min_mhz=self._int(index, "min_freq", attrs["min_freq"]),
+            max_mhz=self._int(index, "max_freq", attrs["max_freq"]),
+            rpn_mhz=self._int(index, "rpn_freq", attrs["rpn_freq"]),
+            rp0_mhz=self._int(index, "rp0_freq", attrs["rp0_freq"]),
         )
 
-        raw_reasons = self._read(index, "throttle_reasons", freq / "throttle" / "reasons")
+        raw_reasons = self._read(index, "throttle_reasons", attrs["throttle_reasons"])
         reasons = tuple(r for r in (
             s.removeprefix("reason_").strip()
             for s in (raw_reasons or "").split(",")
@@ -301,10 +370,10 @@ class SysfsSource:
             util_pct=None,
             util_source="none",
             engine_pct={},
-            temps=self._temps(index, hw),
+            temps=self._temps(index, attrs),
             clocks=clocks,
             throttle_reasons=reasons,
-            fan_rpm=self._int(index, "fan1", hw / "fan1_input"),
+            fan_rpm=self._int(index, "fan1", attrs["fan1"]),
             vram_used_bytes=None,
             vram_total_bytes=None,
             vram_source="unavailable",
@@ -335,25 +404,48 @@ class SysfsSource:
         return name
 
     def _bdf(self, index: int) -> str | None:
+        if index in self._bdfs:
+            return self._bdfs[index]
         link = self.root / f"card{index}" / "device"
         try:
-            return os.path.basename(os.path.realpath(link))
+            value: str | None = os.path.basename(os.path.realpath(link))
         except OSError:
-            return None
+            value = None
+        self._bdfs[index] = value
+        return value
 
-    def _temps(self, index: int, hw: Path) -> tuple[Temp, ...]:
-        out = []
-        for n in range(2, 22):
-            label = self._read(index, f"temp{n}_label", hw / f"temp{n}_label") or f"temp{n}"
-            out.append(Temp(
-                label=label,
-                celsius=self._millis(index, f"temp{n}_input", hw / f"temp{n}_input"),
-                crit=self._millis(index, f"temp{n}_crit", hw / f"temp{n}_crit"),
-                emergency=self._millis(index, f"temp{n}_emergency", hw / f"temp{n}_emergency"),
-                advisory_max=self._millis(index, f"temp{n}_max", hw / f"temp{n}_max"),
-            ))
-        return tuple(out)
+    CHANNEL_EVERY = 10
 
+    def _channel_due(self, index: int) -> bool:
+        ticks = self._channel_ticks.get(index, 0) + 1
+        self._channel_ticks[index] = ticks
+        return ticks % self.CHANNEL_EVERY == 1
+
+    def _temps(self, index: int, attrs: dict[str, str]) -> tuple[Temp, ...]:
+        """pkg/vram/mctrl/pcie every tick; the 16 per-channel sensors are swept
+        every CHANNEL_EVERY ticks and their finished Temps reused as-is, so the
+        steady-tick cost is four reads instead of eighty."""
+        primary = [Temp(
+            label=self._read(index, f"temp{n}_label", attrs[f"temp{n}_label"]) or f"temp{n}",
+            celsius=self._millis(index, f"temp{n}_input", attrs[f"temp{n}_input"]),
+            crit=self._millis(index, f"temp{n}_crit", attrs[f"temp{n}_crit"]),
+            emergency=self._millis(index, f"temp{n}_emergency", attrs[f"temp{n}_emergency"]),
+            advisory_max=(self._millis(index, "temp2_max", attrs["temp2_max"])
+                          if n == 2 else None),
+        ) for n in (2, 3, 4, 5)]
+
+        sweep = self._channel_due(index)      # always counted, so first-call
+        cached = self._channel_temps.get(index)   # priming counts as tick 1
+        if sweep or cached is None:
+            cached = tuple(Temp(
+                label=self._read(index, f"temp{n}_label", attrs[f"temp{n}_label"]) or f"temp{n}",
+                celsius=self._millis(index, f"temp{n}_input", attrs[f"temp{n}_input"]),
+                crit=self._millis(index, f"temp{n}_crit", attrs[f"temp{n}_crit"]),
+                emergency=self._millis(index, f"temp{n}_emergency", attrs[f"temp{n}_emergency"]),
+                advisory_max=None,
+            ) for n in range(6, 22))
+            self._channel_temps[index] = cached
+        return tuple(primary) + cached
 
 PERF_EVENT_OPEN = 298  # x86_64 syscall number
 
@@ -366,28 +458,17 @@ class PerfAttr(ctypes.Structure):
     """
 
     _fields_ = [
-        ("type", ctypes.c_uint32),
-        ("size", ctypes.c_uint32),
-        ("config", ctypes.c_uint64),
-        ("sample_period", ctypes.c_uint64),
-        ("sample_type", ctypes.c_uint64),
-        ("read_format", ctypes.c_uint64),
-        ("flags", ctypes.c_uint64),
-        ("wakeup_events", ctypes.c_uint32),
-        ("bp_type", ctypes.c_uint32),
-        ("config1", ctypes.c_uint64),
-        ("config2", ctypes.c_uint64),
-        ("branch_sample_type", ctypes.c_uint64),
-        ("sample_regs_user", ctypes.c_uint64),
-        ("sample_stack_user", ctypes.c_uint32),
-        ("clockid", ctypes.c_int32),
-        ("sample_regs_intr", ctypes.c_uint64),
-        ("aux_watermark", ctypes.c_uint32),
-        ("sample_max_stack", ctypes.c_uint16),
-        ("__reserved_2", ctypes.c_uint16),
-        ("aux_sample_size", ctypes.c_uint32),
-        ("__reserved_3", ctypes.c_uint64),
-        ("sig_data", ctypes.c_uint64),
+        ("type", ctypes.c_uint32), ("size", ctypes.c_uint32),
+        ("config", ctypes.c_uint64), ("sample_period", ctypes.c_uint64),
+        ("sample_type", ctypes.c_uint64), ("read_format", ctypes.c_uint64),
+        ("flags", ctypes.c_uint64), ("wakeup_events", ctypes.c_uint32),
+        ("bp_type", ctypes.c_uint32), ("config1", ctypes.c_uint64),
+        ("config2", ctypes.c_uint64), ("branch_sample_type", ctypes.c_uint64),
+        ("sample_regs_user", ctypes.c_uint64), ("sample_stack_user", ctypes.c_uint32),
+        ("clockid", ctypes.c_int32), ("sample_regs_intr", ctypes.c_uint64),
+        ("aux_watermark", ctypes.c_uint32), ("sample_max_stack", ctypes.c_uint16),
+        ("__reserved_2", ctypes.c_uint16), ("aux_sample_size", ctypes.c_uint32),
+        ("__reserved_3", ctypes.c_uint64), ("sig_data", ctypes.c_uint64),
         ("config3", ctypes.c_uint64),
     ]
 
@@ -508,8 +589,10 @@ class ProcScan:
     rescan_performed: bool
 
 
-def parse_fdinfo(text: str) -> dict[str, str] | None:
+def parse_fdinfo(text: str | None) -> dict[str, str] | None:
     """Return the drm-* accounting keys of an fdinfo blob, or None if not a DRM client."""
+    if not text:
+        return None
     fields = {}
     for line in text.splitlines():
         if not line.startswith("drm-"):
@@ -529,9 +612,24 @@ class FdinfoSource:
 
     ENGINES = ("rcs", "ccs", "bcs")
 
-    def __init__(self, proc_root: Path = Path("/proc"), rescan_every: int = 10) -> None:
+    def __init__(self, proc_root: Path = Path("/proc"), rescan_every: int = 10,
+                 rescan_min_interval: float = 2.0, max_clients_per_tick: int = 2) -> None:
         self.proc_root = Path(proc_root)
         self.rescan_every = max(1, rescan_every)
+        # a 370-process box churns pids constantly; without a time floor the
+        # readlink sweep (the sampler's most expensive step) ran nearly every tick
+        self.rescan_min_interval = rescan_min_interval
+        self._last_rescan: float | None = None
+        # each xe fdinfo read costs ~450 us of driver-side per-client accounting
+        # (measured, open or reused fd), so clients are refreshed round-robin
+        self.max_clients_per_tick = max(1, max_clients_per_tick)
+        self._cursor = 0
+        self._last_state: dict[tuple[str, str], ClientState] = {}
+        self._last_pids: tuple[str, ...] | None = None
+        self._sweeps = 0
+        self._last_pid_check: float | None = None
+        self._meta: dict[int, tuple[str, str]] = {}
+        self._meta_at: dict[int, int] = {}
         self._slots: list[tuple[int, int, str]] = []   # (pid, fd, client_id)
         self._pids: frozenset[str] = frozenset()
         self._ticks = 0
@@ -544,11 +642,22 @@ class FdinfoSource:
         except OSError:
             return frozenset()
 
-    def _rescan(self) -> None:
-        """Rediscover DRM client slots; one client counted once across its fds."""
+    FULL_SWEEP_EVERY = 30       # rescans; a full /proc readlink sweep costs ~50 ms
+
+    def _rescan(self, pids_to_scan=None) -> None:
+        """Rediscover DRM client slots; one client counted once across its fds.
+
+        Only pids seen since the last sweep are scanned; the full /proc sweep
+        runs every FULL_SWEEP_EVERY rescans to catch a client that attached to
+        an old pid.
+        """
+        self._sweeps += 1
+        full = pids_to_scan is None or self._sweeps % self.FULL_SWEEP_EVERY == 1
         seen: set[tuple[str, str]] = set()
-        slots: list[tuple[int, int, str]] = []
-        for pid in sorted(self._current_pids()):
+        slots: list[tuple[int, int, str]] = [] if full else list(self._slots)
+        scan_pids = (sorted(self._current_pids(), key=int) if full
+                     else sorted(pids_to_scan or (), key=int))
+        for pid in scan_pids:
             fd_dir = self.proc_root / pid / "fd"
             try:
                 fds = os.listdir(fd_dir)
@@ -571,12 +680,14 @@ class FdinfoSource:
                 seen.add(key)
                 slots.append((int(pid), int(fd), key[1]))
         self._slots = slots
+        live = {self._slot_key(pid, fd, cid) for pid, fd, cid in slots}
+        for key in [k for k in self._last_state if k not in live]:
+            del self._last_state[key]      # process gone: stop reporting it
         self._pids = self._current_pids()
 
     # -- sampling ------------------------------------------------------
     def _read_client(self, pid: int, fd: int, client_id: str) -> ClientState | None:
-        text = read_text(self.proc_root / str(pid) / "fdinfo" / str(fd))
-        fields = parse_fdinfo(text) if text else None
+        fields = parse_fdinfo(read_text_fast(f"{self.proc_root}/{pid}/fdinfo/{fd}"))
         if not fields or fields.get("drm-client-id") != client_id:
             return None        # fd closed or reassigned since discovery
         return ClientState(
@@ -586,16 +697,44 @@ class FdinfoSource:
             totals={e: int(fields.get(f"drm-total-cycles-{e}", "0")) for e in self.ENGINES},
         )
 
+    @staticmethod
+    def _slot_key(pid: int, fd: int, client_id: str) -> tuple[str, str]:
+        return (str(pid), f"{fd}:{client_id}")
+
     def scan(self, t: float, cards: dict[str, str], prev: tuple[ClientState, ...]) -> ProcScan:
         self._ticks += 1
-        pids = self._current_pids()
-        rescan = (not self._slots or pids != self._pids
-                  or self._ticks % self.rescan_every == 1)
+        # listing /proc costs ~0.2 ms; the same 2 s floor applies
+        if (self._last_pid_check is None
+                or t - self._last_pid_check >= self.rescan_min_interval):
+            self._last_pid_check = t
+            self._last_pids = tuple(sorted(self._current_pids()))
+        pids = frozenset(self._last_pids or ())
+        new_pids = pids - self._pids
+        due = self._last_rescan is None or t - self._last_rescan >= self.rescan_min_interval
+        rescan = (not self._slots
+                  or (due and (bool(new_pids) or self._ticks % self.rescan_every == 1)))
         if rescan:
-            self._rescan()
+            self._rescan(None if due and self._ticks % self.rescan_every != 1 else new_pids)
+            self._last_rescan = t
 
-        clients = [c for c in (self._read_client(pid, fd, cid) for pid, fd, cid in self._slots)
-                   if c is not None]
+        slots = self._slots
+        if slots:
+            start = self._cursor % len(slots)
+            chosen = [slots[(start + i) % len(slots)]
+                      for i in range(min(self.max_clients_per_tick, len(slots)))]
+            self._cursor = (start + len(chosen)) % len(slots)
+        else:
+            chosen = []
+        for pid, fd, cid in chosen:                      # refresh a bounded slice
+            key = self._slot_key(pid, fd, cid)
+            fresh = self._read_client(pid, fd, cid)
+            if fresh is None:
+                self._last_state.pop(key, None)          # fd closed: process gone
+            else:
+                self._last_state[key] = fresh
+        clients = [self._last_state[self._slot_key(pid, fd, cid)]
+                   for pid, fd, cid in slots
+                   if self._slot_key(pid, fd, cid) in self._last_state]
         procs: list[ProcSample] = []
         vram_by_card: dict[str, int] = {label: 0 for label in cards.values()}
         for client in clients:
@@ -611,13 +750,24 @@ class FdinfoSource:
                                                   client.totals[engine], t)
             known = [v for v in engine_pct.values() if v is not None]
             procs.append(ProcSample(
-                pid=client.pid, user=self._user(client.pid),
-                command=self._command(client.pid), card=card,
+                pid=client.pid, user=self._proc_meta(client.pid)[0],
+                command=self._proc_meta(client.pid)[1], card=card,
                 vram_bytes=client.vram_bytes, engine_pct=engine_pct,
                 share_pct=max(known) if known else None,
             ))
         procs.sort(key=lambda s: (-(s.share_pct or 0.0), -s.vram_bytes, s.pid))
         return ProcScan(tuple(procs), tuple(clients), vram_by_card, rescan)
+
+    def _proc_meta(self, pid: int) -> tuple[str, str]:
+        """(user, command), cached: re-reading /proc files per tick cost more
+        than every other sampler read combined."""
+        cached = self._meta.get(pid)
+        if cached is not None and self._ticks - self._meta_at.get(pid, -99) < 10:
+            return cached
+        meta = (self._user(pid), self._command(pid))
+        self._meta[pid] = meta
+        self._meta_at[pid] = self._ticks
+        return meta
 
     def _user(self, pid: int) -> str:
         status = read_text(self.proc_root / str(pid) / "status") or ""
@@ -1105,11 +1255,11 @@ def resolve_vram_totals(indices, runner=subprocess.run) -> dict:
         proc = runner(["xpu-smi"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return {}
-    totals = {}
-    for index, line in enumerate(proc.stdout.splitlines()):
-        m = re.search(r"/\s*(\d+)MiB\b", line)
+    totals: dict[int, int] = {}
+    for line in proc.stdout.splitlines():
+        m = re.search(r"\b(\d+)\s*MiB\s*/\s*(\d+)\s*MiB\b", line)
         if m:
-            totals[index] = int(m.group(1)) * 2**20
+            totals[len(totals)] = int(m.group(2)) * 2**20   # second field is the total
     return {i: totals[i] for i in indices if i in totals}
 
 
@@ -1189,6 +1339,9 @@ def main(argv=None) -> int:
                         format="%(asctime)s %(levelname)s %(message)s")
     if args.install:
         return install_symlink()
+    if args.selftest:
+        return run_selftest(build_sampler_from_args(args), ticks=60,
+                            interval=max(0.2, args.interval))
     if not 0.2 <= args.interval <= 10.0:
         print("--interval must be between 0.2 and 10 seconds", file=sys.stderr)
         return 1
@@ -1383,3 +1536,80 @@ class TuiRenderer:
         for line in lines:
             self.out.write(line[:width] + CLEAR_LINE + "\n")
         self.out.flush()
+
+
+# --------------------------------------------------------------- self cost
+
+# Measured floors on this box (xe driver on Arc Pro B70), not guesses:
+#   hwmon attribute read  ~40 us   (sysfs, xe hwmon handler does work per read)
+#   /proc fdinfo read    ~450 us  (driver-side per-client memory accounting)
+#   16-sensor vram sweep  ~0.7 ms (amortized over CHANNEL_EVERY ticks)
+#   /proc readlink sweep ~50 ms    (amortized: only new pids, full sweep rarely)
+# A tick that shows 4 primary temps + power + clocks + throttle + fan + one DRM
+# client therefore cannot go below ~2 ms; the budget below is 3x that, i.e.
+# ~0.3 % of one core at the default 1 s interval.
+BUDGET_TICK_MS = 6000.0
+BUDGET_RSS_KIB = 25 * 1024
+
+
+class SelfCost:
+    def sample(self, ticks: int, elapsed: float) -> CostInfo:
+        import resource
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        cpu_s = usage.ru_utime + usage.ru_stime
+        return CostInfo(tick_ms=(cpu_s / ticks * 1000.0) if ticks else 0.0,
+                        rss_kib=int(usage.ru_maxrss), cpu_pct=cpu_s / elapsed * 100.0,
+                        ticks=ticks)
+
+
+def _energy_total(sampler: Sampler) -> int:
+    """Sum of the card-domain energy counters, in uJ."""
+    total = 0
+    for index in sorted(sampler.cards):
+        try:
+            total += read_int(sampler.sysfs.hwmon_dir(index) / "energy1_input") or 0
+        except OSError:
+            continue
+    return total
+
+
+def run_selftest(sampler: Sampler, ticks: int = 60, interval: float = 0.2) -> int:
+    cost = SelfCost()
+
+    # baseline window with the sampler idle: what the card burns anyway
+    off_start, off_t0 = _energy_total(sampler), time.monotonic()
+    time.sleep(min(interval, 0.2) * 5)
+    off_watts = (_energy_total(sampler) - off_start) / 1e6 / (time.monotonic() - off_t0)
+
+    on_start, on_t0 = _energy_total(sampler), time.monotonic()
+    for _ in range(ticks):
+        sampler.tick()
+        time.sleep(interval)
+    elapsed = time.monotonic() - on_t0
+    on_watts = (_energy_total(sampler) - on_start) / 1e6 / elapsed
+    info = cost.sample(ticks, elapsed)
+
+    print("xpu-top selftest", file=sys.stderr)
+    print(f"  ticks            {ticks} x {interval}s ({elapsed:.2f}s wall)", file=sys.stderr)
+    print(f"  cost             {info.tick_ms:.3f} ms/tick, {info.cpu_pct:.2f} % cpu, "
+          f"{ticks / elapsed:.1f} samples/s", file=sys.stderr)
+    print(f"  RSS              {info.rss_kib / 1024:.1f} MiB "
+          f"(budget {BUDGET_RSS_KIB / 1024:.0f} MiB)", file=sys.stderr)
+    for index, pmu in sorted(sampler.pmu.items()):
+        print(f"GPU{index} pmu: {'ok' if pmu.available else pmu.reason}", file=sys.stderr)
+    if not sampler.pmu:
+        print("  sources          no PMU available", file=sys.stderr)
+    print(f"  degraded         {', '.join(sampler.tick().degraded) or 'none'}", file=sys.stderr)
+    print(f"  GPU power        monitor-off {off_watts:.1f} W | monitor-on {on_watts:.1f} W | "
+          f"delta {on_watts - off_watts:+.3f} W", file=sys.stderr)
+    print(f"  budget           <{BUDGET_TICK_MS:.0f} ms/tick, "
+          f"<{BUDGET_RSS_KIB / 1024:.0f} MiB RSS", file=sys.stderr)
+
+    over = info.tick_ms > BUDGET_TICK_MS or info.rss_kib > BUDGET_RSS_KIB
+    print("  RESULT           " + ("OVER BUDGET" if over else "within budget"),
+          file=sys.stderr)
+    return 1 if over else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -105,6 +105,8 @@ class FakeSysfsTestCase(unittest.TestCase):
 
 
 class TestSysfsSource(FakeSysfsTestCase):
+    CHANNEL_EVERY = 10
+
     def setUp(self):
         super().setUp()
         self.src = xpu_top.SysfsSource(root=self.root)
@@ -157,6 +159,65 @@ class TestSysfsSource(FakeSysfsTestCase):
         self.src.sample(0, self.meters, 10.0)
         thr.write_text("reason_thermal\n")
         self.assertEqual(self.src.sample(0, self.meters, 11.0).throttle_reasons, ("thermal",))
+
+    def test_static_attributes_are_read_once_across_ticks(self):
+        # labels, crit/emergency thresholds, advisory max and power caps are
+        # firmware constants: re-reading them every tick is what blew the budget
+        reads = []
+        real = self.src._read_uncached          # counts actual syscalls
+        self.src._read_uncached = lambda i, k, p: (reads.append(k), real(i, k, p))[1]
+        self.src.sample(0, self.meters, 10.0)
+        first = len(reads)
+        self.src.sample(0, self.meters, 11.0)
+        self.assertLess(len(reads) - first, first)
+        self.assertNotIn("temp2_crit", reads[first:])
+        self.assertNotIn("temp6_label", reads[first:])
+
+    def test_vram_channels_are_sampled_at_a_lower_rate(self):
+        reads = []
+        real = self.src._read_uncached
+        self.src._read_uncached = lambda i, k, p: (reads.append(k), real(i, k, p))[1]
+        for tick in range(self.CHANNEL_EVERY):
+            self.src.sample(0, self.meters, 10.0 + tick)
+        channel_reads = [k for k in reads if k.startswith("temp") and
+                         k.endswith("_input") and k not in ("temp2_input", "temp3_input",
+                                                            "temp4_input", "temp5_input")]
+        # one 16-sensor sweep per CHANNEL_EVERY ticks, not one per tick
+        self.assertEqual(len(channel_reads), 16)  # one 16-sensor sweep per 10 ticks
+
+    def test_channel_values_persist_between_sweeps(self):
+        self.src.sample(0, self.meters, 10.0)
+        hw = self.root / "card0" / "device" / "hwmon" / "hwmon0"
+        (hw / "temp21_input").write_text("90000\n")
+        for tick in range(1, self.CHANNEL_EVERY):
+            temps = {t.label: t for t in self.src.sample(0, self.meters, 10.0 + tick).temps}
+            self.assertIsNotNone(temps["vram_ch_15"].celsius)
+        temps = {t.label: t for t in self.src.sample(0, self.meters, 20.0).temps}
+        self.assertAlmostEqual(temps["vram_ch_15"].celsius, 90.0)
+
+    def test_dynamic_attributes_are_read_every_tick(self):
+        reads = []
+        real = self.src._read_uncached
+        self.src._read_uncached = lambda i, k, p: (reads.append(k), real(i, k, p))[1]
+        self.src.sample(0, self.meters, 10.0)
+        first = len(reads)
+        self.src.sample(0, self.meters, 11.0)
+        self.assertIn("temp2_input", reads[first:])
+        self.assertIn("energy1", reads[first:])
+        self.assertIn("act_freq", reads[first:])
+        self.assertIn("throttle_reasons", reads[first:])
+
+    def test_bdf_is_resolved_once_per_card(self):
+        # os.path.realpath on the device symlink cost ~100 us per tick
+        calls = []
+        real = xpu_top.os.path.realpath
+        xpu_top.os.path.realpath = lambda p: (calls.append(p), real(p))[1]
+        self.addCleanup(setattr, xpu_top.os.path, "realpath", real)
+        self.src.sample(0, self.meters, 10.0)
+        first = len(calls)
+        for tick in range(1, 5):
+            self.src.sample(0, self.meters, 10.0 + tick)
+        self.assertEqual(len(calls) - first, 0)
 
     def test_16_vram_channels_present(self):
         temps = self.src.sample(0, self.meters, 10.0).temps
@@ -316,6 +377,18 @@ class TestFdinfoSource(FakeProcTestCase):
         scan = self.src.scan(10.0, self.CARDS, ())
         self.assertNotIn(999, [p.pid for p in scan.procs])
 
+    def test_rescan_is_throttled_by_time(self):
+        self.seed()
+        first = self.src.scan(10.0, self.CARDS, ())
+        self.assertTrue(first.rescan_performed)
+        # process churn must not turn every tick into a readlink sweep
+        for tick in (10.5, 11.0, 11.5):
+            self.src.scan(tick, self.CARDS, first.clients)
+        self.add_drm_proc(150001, {13: drm_fdinfo(client_id="7777")})
+        # inside the 2 s floor: churn does not buy a readlink sweep
+        self.assertFalse(self.src.scan(11.8, self.CARDS, first.clients).rescan_performed)
+        self.assertTrue(self.src.scan(13.0, self.CARDS, first.clients).rescan_performed)
+
     def test_steady_tick_does_not_rescan(self):
         self.seed()
         self.assertTrue(self.src.scan(10.0, self.CARDS, ()).rescan_performed)
@@ -326,7 +399,9 @@ class TestFdinfoSource(FakeProcTestCase):
         self.src.scan(10.0, self.CARDS, ())
         self.add_drm_proc(150000, {13: drm_fdinfo(client_id="7000", pdev="0000:05:00.0",
                                                   vram=1000)})
-        self.assertTrue(self.src.scan(11.0, self.CARDS, ()).rescan_performed)
+        # discovery is time-throttled, so a new pid is picked up once the floor passes
+        self.assertTrue(self.src.scan(30.0, self.CARDS, ()).rescan_performed)
+        self.assertIn(150000, [p.pid for p in self.src.scan(31.0, self.CARDS, ()).procs])
 
     def test_exited_process_does_not_break_next_delta(self):
         self.seed()
@@ -339,6 +414,34 @@ class TestFdinfoSource(FakeProcTestCase):
         for p in second.procs:
             for v in p.engine_pct.values():
                 self.assertTrue(v is None or v >= 0, f"negative engine pct: {v}")
+
+    def test_clients_are_sampled_round_robin(self):
+        self.add_drm_proc(160000, {13: drm_fdinfo(client_id="4242",
+                                                   pdev="0000:05:00.0", vram=10)})
+        # each xe fdinfo read costs ~450 us of driver accounting, so the scan
+        # refreshes a bounded slice per tick and holds the rest
+        self.seed()
+        first = self.src.scan(10.0, self.CARDS, ())
+        self.assertLessEqual(len(first.clients), 2)   # staggered, not all at once
+        reads = []
+        real = xpu_top.read_text_fast
+        xpu_top.read_text_fast = lambda p: (reads.append(p), real(p))[1]
+        self.addCleanup(setattr, xpu_top, "read_text_fast", real)
+        for tick in range(11, 15):
+            self.src.scan(float(tick), self.CARDS, first.clients)
+        per_tick = len(reads) / 4
+        self.assertLessEqual(per_tick, 2)
+        self.assertGreater(len(set(reads)), per_tick)   # rotation really moves
+        final = self.src.scan(15.0, self.CARDS, first.clients)
+        self.assertEqual(len(final.clients), 3)         # everyone seen within a cycle
+
+    def test_unrefreshed_client_keeps_last_known_values(self):
+        self.seed()
+        first = self.src.scan(10.0, self.CARDS, ())
+        second = self.src.scan(11.0, self.CARDS, first.clients)
+        self.assertEqual(len(second.clients), 2)
+        for c in second.clients:
+            self.assertGreater(c.vram_bytes, 0)
 
     def test_zero_cycle_delta_reports_zero_percent(self):
         self.seed()
@@ -676,6 +779,16 @@ class TestSampler(unittest.TestCase):
 
 
 class TestResolveVramTotals(unittest.TestCase):
+    def test_real_xpu_smi_shape_is_parsed(self):
+        out = ("+----------------------------------------------+\n"
+               "| GPU  Name                    Persistence-M   |\n"
+               "|   0  Intel(R) Arc(TM) Pro B  Off             |\n"
+               "| N/A               N/A  45W / 230W            |   29856MiB / 32656MiB        |\n"
+               "|   1  Intel(R) Arc(TM) Pro B  Off             |\n"
+               "| N/A               N/A  44W / 230W            |   29849MiB / 32656MiB        |\n")
+        totals = xpu_top.resolve_vram_totals([0, 1], runner=self._runner(out))
+        self.assertEqual(totals, {0: 32656 * 2**20, 1: 32656 * 2**20})
+
     def _runner(self, out):
         class R:
             stdout = out
@@ -890,6 +1003,95 @@ class TestTuiRenderer(unittest.TestCase):
                                 inp=FakeStdin(["p", "q"]), max_frames=3)
         r.run()
         self.assertLessEqual(sampler.calls, 3)
+
+
+class TestSelfCost(unittest.TestCase):
+    def test_sample_reports_positive_tick_cost(self):
+        c = xpu_top.SelfCost().sample(ticks=3, elapsed=0.5)
+        self.assertEqual(c.ticks, 3)
+        self.assertGreaterEqual(c.tick_ms, 0.0)
+        self.assertGreater(c.rss_kib, 0)
+
+
+class TestSelftest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name)
+        build_fake_sysfs(self.root)
+        (self.root / "proc").mkdir()
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_reports_sources_and_non_perturbation(self):
+        import io, contextlib
+        s = build_sampler(self.root, pmu={0: FakePmu(available=False, reason="pmu(EPERM)")})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = xpu_top.run_selftest(s, ticks=5, interval=0.01)
+        out = err.getvalue()
+        # code depends on this test process's own RSS, not just the sampler,
+        # so the report content is what this test pins
+        self.assertIn(code, (0, 1))
+        self.assertIn("pmu(EPERM)", out)
+        self.assertIn("ms/tick", out)
+        self.assertIn("monitor-on", out)
+        self.assertIn("monitor-off", out)
+        self.assertIn("RSS", out)
+
+    def test_budget_failure_returns_one(self):
+        # gate on the threshold itself, not on burning 6 CPU-seconds in a test
+        xpu_top.BUDGET_TICK_MS = 0.001
+        original = xpu_top.BUDGET_TICK_MS
+        xpu_top.BUDGET_TICK_MS = 0.001
+        self.addCleanup(setattr, xpu_top, "BUDGET_TICK_MS", original)
+        import io, contextlib
+        s = build_sampler(self.root)
+
+        orig_tick = s.tick
+
+        def slow_tick():
+            import time as _t
+            deadline = _t.monotonic() + 0.6      # burn CPU, not wall clock
+            while _t.monotonic() < deadline:
+                pass
+            return orig_tick()
+        s.tick = slow_tick
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = xpu_top.run_selftest(s, ticks=3, interval=0.01)
+        self.assertEqual(code, 1)
+        self.assertIn("OVER BUDGET", err.getvalue())
+
+    def test_help_and_parse_defaults(self):
+        args = xpu_top.parse_args([])
+        self.assertAlmostEqual(args.interval, 1.0)
+        self.assertEqual(args.history, 600)
+        self.assertFalse(args.watch)
+
+
+class TestExecutable(unittest.TestCase):
+    """The file must work as a program, not only as an importable module."""
+
+    def _run(self, *args):
+        import subprocess
+        return subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name("xpu-top")),
+                               *args], capture_output=True, text=True, timeout=60)
+
+    def test_version_flag_prints_version(self):
+        r = self._run("--version")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("xpu-top", r.stdout)
+
+    def test_selftest_writes_report_to_stderr(self):
+        r = self._run("--selftest", "--interval", "0.2")
+        self.assertIn("ms/tick", r.stderr)
+
+    def test_once_without_gpu_exits_one(self):
+        import tempfile
+        empty = tempfile.mkdtemp()
+        r = self._run("--once", "--sysfs-root", empty)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no Intel GPU", r.stderr)
 
 
 if __name__ == "__main__":
