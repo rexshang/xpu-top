@@ -20,6 +20,7 @@ import termios
 import time
 import tty
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1164,12 +1165,14 @@ def footer(cost: CostInfo | None, log_path: str | None, width: int, style: Style
 
 
 def render_once(snap: Snapshot, hist: History, cost: CostInfo | None, width: int,
-                style: Style) -> str:
+                style: Style, sticky: Sequence[str] = ()) -> str:
     out: list[str] = []
     for i, gpu in enumerate(snap.gpus):
         if i:
             out.append("")
         out += gpu_panel(gpu, hist, width, style)
+    if sticky:                       # persists until the condition recovers
+        out.append(style.paint("⚠ " + " · ".join(sticky), COLORS["red"]))
     out.append("")
     out += process_table(snap.procs, width, style)
     if snap.degraded:
@@ -1178,7 +1181,7 @@ def render_once(snap: Snapshot, hist: History, cost: CostInfo | None, width: int
     return "\n".join(out)
 
 
-def to_json(snap: Snapshot) -> str:
+def to_json(snap: Snapshot, sticky: Sequence[str] = ()) -> str:
     gpus = []
     for gpu in snap.gpus:
         gpus.append({
@@ -1205,6 +1208,7 @@ def to_json(snap: Snapshot) -> str:
                    "vram_bytes": p.vram_bytes, "engine_pct": p.engine_pct,
                    "share_pct": p.share_pct} for p in snap.procs],
         "degraded": list(snap.degraded),
+        "sticky": list(sticky),
     }, indent=2)
 
 
@@ -1358,13 +1362,15 @@ class WatchRenderer:
             snap = self.sampler.tick()
             width = shutil.get_terminal_size((100, 24)).columns
             self.out.write("\x1b[2J\x1b[H" if self.out.isatty() else "")
-            self.out.write(render_once(snap, self.sampler.history, None, width, self.style))
+            self.out.write(render_once(snap, self.sampler.history, None, width, self.style,
+                                       sticky=self.sampler.watcher.sticky()))
             self.out.write("\n\n")
             self.out.flush()
             self.blocks += 1
             if self.max_blocks is None:
                 time.sleep(self.interval)
-        return exit_code_for(self.sampler.tick(), [])
+        snap = self.sampler.tick()
+        return exit_code_for(snap, getattr(self.sampler, "last_events", []))
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -1408,9 +1414,12 @@ def build_sampler_from_args(args: argparse.Namespace) -> Sampler:
             except Exception:      # never let the PMU break the sampler
                 pmu[index] = None
     totals = resolve_vram_totals(indices)
-    return Sampler(sysfs=sysfs, fdinfo=FdinfoSource(proc_root=Path(args.proc_root)),
-                   pmu={k: v for k, v in pmu.items() if v is not None},
-                   vram_total=totals, interval=args.interval, cards=cards)
+    sampler = Sampler(sysfs=sysfs, fdinfo=FdinfoSource(proc_root=Path(args.proc_root)),
+                      pmu={k: v for k, v in pmu.items() if v is not None},
+                      vram_total=totals, interval=args.interval, cards=cards)
+    sampler.history = History(args.history)
+    sampler.sort_key = args.sort
+    return sampler
 
 
 def main(argv=None) -> int:
@@ -1419,6 +1428,14 @@ def main(argv=None) -> int:
                         format="%(asctime)s %(levelname)s %(message)s")
     if args.install:
         return install_symlink()
+    if (args.all_procs and not os.environ.get("XPU_TOP_REEXEC")
+            and hasattr(os, "geteuid") and os.geteuid() != 0):
+        forwarded = [a for a in (argv if argv is not None else sys.argv[1:])
+                     if a != "--all-procs"]
+        if _reexec_as_root(forwarded):
+            return 0                      # the root child produced the output
+        print("--all-procs: could not re-exec via sudo -n; showing only your own "
+              "processes (degraded)", file=sys.stderr)
     if args.selftest:
         return run_selftest(build_sampler_from_args(args), ticks=60,
                             interval=max(0.2, args.interval))
@@ -1445,11 +1462,12 @@ def main(argv=None) -> int:
         time.sleep(min(args.interval, 0.5))
         snap = sampler.tick()
         if args.json:
-            print(to_json(snap))
+            print(to_json(snap, sticky=sampler.watcher.sticky()))
         elif args.csv:
             print(to_csv(snap))
         else:
-            print(render_once(snap, sampler.history, None, 100, Style(False, True)))
+            print(render_once(snap, sampler.history, None, 100, Style(False, True),
+                              sticky=sampler.watcher.sticky()))
         log.write(sampler.last_events if hasattr(sampler, "last_events") else [])
         return exit_code_for(snap, sampler.last_events if hasattr(sampler, "last_events") else [])
 
@@ -1457,7 +1475,7 @@ def main(argv=None) -> int:
     want_tui = not args.watch and tty_ok and not args.ascii
     if args.watch or not tty_ok or args.ascii or not want_tui:
         return WatchRenderer(sampler, style, log).run()
-    return TuiRenderer(sampler, style, args.interval).run()
+    return TuiRenderer(sampler, style, args.interval, args.sort).run()
 
 
 class TuiState:
@@ -1608,18 +1626,24 @@ class TuiRenderer:
                 elif action == "watch":
                     break
                 elif action == "json" and self.last_snapshot is not None:
-                    print(to_json(self.last_snapshot), file=sys.stderr)
+                    print(to_json(self.last_snapshot,
+                                  sticky=self.sampler.watcher.sticky()), file=sys.stderr)
                 time.sleep(self.state.interval if not self.state.paused else 0.05)
         except BaseException:
             self._restore()
             raise
         self._restore()
-        return 0
+        snap = self.last_snapshot
+        return exit_code_for(snap, getattr(self.sampler, "last_events", [])) \
+            if snap is not None else 0
 
     def _draw(self, snap: Snapshot) -> None:
         width = shutil.get_terminal_size((100, 24)).columns
+        if self.state.theme:
+            self.style = Style(color=self.style.color, ascii_only=True)
         ordered = replace(snap, gpus=self._sorted_gpus(snap))
-        lines = render_once(ordered, self.sampler.history, None, width, self.style).splitlines()
+        lines = render_once(ordered, self.sampler.history, None, width, self.style,
+                            sticky=self.sampler.watcher.sticky()).splitlines()
         self.out.write(HOME)
         for line in lines:
             self.out.write(line[:width] + CLEAR_LINE + "\n")
@@ -1697,6 +1721,19 @@ def run_selftest(sampler: Sampler, ticks: int = 60, interval: float = 0.2) -> in
     print("  RESULT           " + ("OVER BUDGET" if over else "within budget"),
           file=sys.stderr)
     return 1 if over else 0
+
+
+def _reexec_as_root(argv) -> bool:
+    """Re-run this program as root so every process is visible. False if not possible."""
+    if shutil.which("sudo") is None:
+        return False
+    try:
+        proc = subprocess.run(
+            ["sudo", "-n", sys.executable, str(Path(__file__).resolve()), *argv],
+            env={**os.environ, "XPU_TOP_REEXEC": "1"})
+    except OSError:
+        return False
+    return proc.returncode == 0
 
 
 def install_symlink(link: Path = Path.home() / ".local/bin/xpu-top",

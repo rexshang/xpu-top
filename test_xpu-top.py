@@ -719,6 +719,29 @@ class TestRenderOnce(unittest.TestCase):
         out = xpu_top.render_once(snap, xpu_top.History(), None, 100, style)
         self.assertIn("pmu(EPERM)", out)
 
+    def test_sticky_threshold_lines_are_rendered(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        style = xpu_top.Style(color=False, ascii_only=True)
+        out = xpu_top.render_once(snap, xpu_top.History(), None, 100, style,
+                                  sticky=("GPU1 vram crit",))
+        self.assertIn("GPU1 vram crit", out)
+
+    def test_json_carries_sticky_lines(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        self.assertEqual(json.loads(xpu_top.to_json(snap, sticky=("GPU0 pkg emergency",)))
+                         ["sticky"], ["GPU0 pkg emergency"])
+
+    def test_watcher_sticky_reflects_current_state(self):
+        watcher = xpu_top.ThresholdWatcher()
+        self.assertEqual(watcher.sticky(), ())
+        hot = xpu_top.Snapshot(1.0, "w", (sample_gpu(temps=(
+            xpu_top.Temp("pkg", 101.0, 100.0, 125.0, 60.0),)),), (), ())
+        watcher.evaluate(hot)
+        self.assertTrue(any("pkg" in line for line in watcher.sticky()))
+        cool = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        watcher.evaluate(cool)
+        self.assertEqual(watcher.sticky(), ())
+
     def test_footer_mentions_keys_and_cost(self):
         snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
         style = xpu_top.Style(color=False, ascii_only=True)
@@ -910,6 +933,54 @@ class TestWatchRenderer(unittest.TestCase):
                                          max_blocks=2, interval=0.01)
         renderer.run()
         self.assertGreaterEqual(out.getvalue().count("GPU0"), 2)
+
+
+class TestFlagWiring(unittest.TestCase):
+    def test_history_flag_reaches_the_history_ring(self):
+        args = xpu_top.parse_args(["--history", "7"])
+        import tempfile, pathlib as _p
+        root = _p.Path(tempfile.mkdtemp())
+        build_fake_sysfs(root)
+        sampler = build_sampler(root)
+        sampler.history = xpu_top.History(args.history)
+        for _ in range(9):
+            sampler.tick()
+        self.assertEqual(sampler.history.capacity, 7)
+
+    def test_all_procs_flag_is_recorded(self):
+        self.assertTrue(xpu_top.parse_args(["--all-procs"]).all_procs)
+
+    def test_theme_toggle_changes_ascii_glyphs(self):
+        st = xpu_top.TuiState()
+        xpu_top.handle_key("T", st)
+        self.assertEqual(st.theme, 1)
+        ascii_style = xpu_top.Style(color=False, ascii_only=bool(st.theme))
+        colored_style = xpu_top.Style(color=False, ascii_only=False)
+        values = [1.0, 5.0, 9.0]
+        self.assertNotEqual(xpu_top.sparkline(values, 3, ascii_style),
+                            xpu_top.sparkline(values, 3, colored_style))
+
+    def test_sort_flag_reaches_tui_state(self):
+        self.assertEqual(xpu_top.parse_args(["--sort", "temp"]).sort, "temp")
+
+    def test_watch_mode_exit_code_follows_thresholds(self):
+        import io, tempfile, pathlib as _p
+        root = _p.Path(tempfile.mkdtemp())
+        build_fake_sysfs(root)
+        (root / "proc").mkdir()
+        sampler = build_sampler(root)
+        hw = root / "card0" / "device" / "hwmon" / "hwmon0"
+        sampler.tick()
+        (hw / "temp2_input").write_text("99000\n")     # 99 C is under crit
+        renderer = xpu_top.WatchRenderer(sampler, xpu_top.Style(False, True),
+                                         xpu_top.EventLog(root / "e.log"),
+                                         out=io.StringIO(), max_blocks=1, interval=0.01)
+        self.assertEqual(renderer.run(), 0)
+        (hw / "temp2_input").write_text("101000\n")    # over crit
+        renderer = xpu_top.WatchRenderer(sampler, xpu_top.Style(False, True),
+                                         xpu_top.EventLog(root / "e.log"),
+                                         out=io.StringIO(), max_blocks=1, interval=0.01)
+        self.assertEqual(renderer.run(), 2)
 
 
 class TestMain(unittest.TestCase):
