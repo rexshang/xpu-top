@@ -1053,6 +1053,68 @@ class FakeSampler:
         return snap
 
 
+class BlockingStdin:
+    """A tty that is not ready: reading it would block forever.
+
+    Models the real failure - the frame loop must poll for a key, not block on one.
+    """
+
+    def __init__(self, ready_after=None):
+        # ready_after=None: input never arrives (the regression case)
+        # ready_after=N:    input arrives after N readiness polls
+        self.polls = 0
+        self.ready_after = ready_after
+        self.pending = False
+
+    def isatty(self):
+        return True
+
+    def fileno(self):
+        raise OSError("no fileno in test")
+
+    def input_pending(self):
+        """Models select(): input is pending only once it has "arrived"."""
+        if self.ready_after is None:
+            return False
+        self.polls += 1
+        if self.polls > self.ready_after:
+            self.pending = True
+        return self.pending
+
+    def read(self, n):
+        if not self.pending:
+            raise AssertionError("blocking read on a tty with no input ready")
+        self.pending = False
+        return "q"
+
+
+class LyingStdin(FakeStdin if False else object):
+    """A stream with the trap that caused the freeze.
+
+    sys.stdin.readable() answers "can this stream be read", which is True on a
+    tty even with nothing typed. Probing with it makes the loop think a key is
+    waiting and then block on read().
+    """
+
+    def __init__(self):
+        self.keys = []
+
+    def isatty(self):
+        return True
+
+    def fileno(self):
+        raise OSError("no fileno in test")
+
+    def readable(self):
+        return True          # <- the trap: True, but nothing is pending
+
+    def input_pending(self):
+        return False
+
+    def read(self, n):
+        raise AssertionError("blocking read: nothing was pending")
+
+
 class FakeStdin:
     """Text-mode stdin, like the real sys.stdin."""
 
@@ -1150,6 +1212,33 @@ class TestTuiRenderer(unittest.TestCase):
         written = out.getvalue()
         self.assertIn("\x1b[?1049l", written)     # leave alt screen
         self.assertIn("\x1b[?25h", written)       # show cursor
+
+    def test_a_stream_that_lies_about_readability_does_not_freeze(self):
+        sampler = FakeSampler([self._snap()])
+        out = io.StringIO()
+        r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
+                                inp=LyingStdin(), max_frames=3)
+        self.assertEqual(r.run(), 0)
+        self.assertEqual(r.frames, 3)
+
+    def test_frames_advance_without_any_keystroke(self):
+        # regression: the key read used to block, so the dashboard froze until
+        # the user pressed something
+        sampler = FakeSampler([self._snap()])
+        out = io.StringIO()
+        r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
+                                inp=BlockingStdin(), max_frames=4)
+        self.assertEqual(r.run(), 0)
+        self.assertEqual(sampler.calls, 5)          # baseline + one per frame
+        self.assertGreaterEqual(out.getvalue().count("GPU0"), 4)
+
+    def test_quit_key_is_seen_when_it_arrives(self):
+        sampler = FakeSampler([self._snap()])
+        out = io.StringIO()
+        r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
+                                inp=BlockingStdin(ready_after=2), max_frames=99)
+        self.assertEqual(r.run(), 0)
+        self.assertLess(r.frames, 99)               # it exited on the key, not the cap
 
     def test_keys_work_with_text_mode_stdin(self):
         # sys.stdin.read() returns str, not bytes: the key loop must cope

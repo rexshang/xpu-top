@@ -11,6 +11,7 @@ import logging
 import os
 import pwd
 import re
+import select
 import shutil
 import signal
 import struct
@@ -1577,6 +1578,24 @@ class TuiRenderer:
         except OSError:
             pass
 
+    def _key_ready(self) -> bool:
+        """Is a keystroke waiting? Must never block.
+
+        Getting this wrong freezes the dashboard between frames: it renders one
+        sample and then sits in a blocking read until the user presses something.
+        (Do NOT probe with the stream's own readable() - that means "can be
+        read", not "has data", and it is always True on a tty.)
+        """
+        try:
+            fd = self.inp.fileno()
+        except (OSError, ValueError, AttributeError):
+            probe = getattr(self.inp, "input_pending", None)
+            return bool(probe()) if probe is not None else True
+        try:
+            return bool(select.select([fd], [], [], 0)[0])
+        except (OSError, ValueError):
+            return True
+
     def _read_key(self) -> str:
         # sys.stdin is a text stream (str); a piped binary stream gives bytes
         try:
@@ -1617,7 +1636,7 @@ class TuiRenderer:
                     self._draw(snap)
                     self.state.dirty = False
                     self.frames += 1
-                key = self._read_key()
+                key = self._read_key() if self._key_ready() else ""
                 action = handle_key(key, self.state)
                 if action == "quit":
                     break
@@ -1628,10 +1647,30 @@ class TuiRenderer:
                 elif action == "json" and self.last_snapshot is not None:
                     print(to_json(self.last_snapshot,
                                   sticky=self.sampler.watcher.sticky()), file=sys.stderr)
-                time.sleep(self.state.interval if not self.state.paused else 0.05)
+                # sleep in small slices so a keystroke is noticed quickly
+                deadline = time.monotonic() + (0.05 if self.state.paused
+                                                else self.state.interval)
+                while time.monotonic() < deadline and self.state.paused is not True:
+                    if self._key_ready():
+                        key = self._read_key()
+                        action = handle_key(key, self.state)
+                        if action == "quit":
+                            return self._finish()
+                        if action == "watch":
+                            return self._finish()
+                        if action == "json" and self.last_snapshot is not None:
+                            print(to_json(self.last_snapshot,
+                                          sticky=self.sampler.watcher.sticky()),
+                                  file=sys.stderr)
+                        if not self.state.paused:
+                            break
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         except BaseException:
             self._restore()
             raise
+        return self._finish()
+
+    def _finish(self) -> int:
         self._restore()
         snap = self.last_snapshot
         return exit_code_for(snap, getattr(self.sampler, "last_events", [])) \
