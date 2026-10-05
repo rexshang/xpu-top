@@ -120,5 +120,11 @@ python3 test_xpu-top.py -v
 ```
 
 Unit tests against fake sysfs and `/proc` trees, a fake `perf_event_open`, and
-golden rendering output. `test_partial_visibility_is_labelled_not_hidden` chmods a
+golden rendering output (134 tests; ~20 s).
+
+Layout: at ≥100 columns the power/utilisation gauges sit side by side with the
+temperature column, separated by `│` (so a sparkline can never read as a
+temperature bar); below that the panels stack. Gauge sparklines are right-
+aligned and scaled to a stable maximum (PL1 for power, 100% for utilisation),
+so they do not creep or exaggerate noise. `test_partial_visibility_is_labelled_not_hidden` chmods a
 fake proc directory to `000`, so run the suite as your normal user rather than root.

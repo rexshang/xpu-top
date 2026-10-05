@@ -933,6 +933,12 @@ def exit_code_for(snap: Snapshot, events) -> int:
 # TUI testable.
 
 RESET = "\x1b[0m"
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+def strip_ansi(text: str) -> str:
+    """Visible width of a styled string: escape sequences are not columns."""
+    return ANSI_RE.sub("", text)
 DASH = "—"
 SPARK = "▁▂▃▄▅▆▇█"
 SPARK_ASCII = ".:-=+*#"
@@ -974,18 +980,64 @@ def bar(fraction: float, width: int, style: Style, hot: bool = False) -> str:
     return body
 
 
-def sparkline(values, width: int, style: Style) -> str:
+def sparkline(values, width: int, style: Style, vmax: float | None = None) -> str:
+    """Fixed-width trend, newest sample at the right.
+
+    Two rules learned the hard way:
+    - it is right-aligned and padded with spaces, so it does not visibly grow
+      from the left as history accumulates;
+    - given vmax it is scaled against that (a power budget, 100 %), not against
+      the min/max of the window, which turns noise into a fake trend.
+    """
     glyphs = SPARK_ASCII if style.ascii_only else SPARK
     vals = list(values)[-width:]
     if not vals:
         return " " * width
-    lo, hi = min(vals), max(vals)
-    span = hi - lo
-    if span <= 0:
-        return glyphs[0] * len(vals)
-    out = "".join(glyphs[min(int((v - lo) / span * (len(glyphs) - 1)), len(glyphs) - 1)]
-                  for v in vals)
-    return out.ljust(width)
+    if vmax:
+        lo, span = 0.0, float(vmax)
+    else:
+        lo, span = min(vals), max(vals) - min(vals)
+    out = []
+    for value in vals:
+        if span <= 0:
+            out.append(glyphs[0])
+        else:
+            frac = (value - lo) / span
+            idx = int(min(max(frac, 0.0), 1.0) * (len(glyphs) - 1))
+            out.append(glyphs[idx])
+    return (" " * (width - len(out)) + "".join(out))
+
+
+def _clip(line: str, width: int) -> str:
+    """Cut to a visible width, counting escape sequences as zero columns."""
+    if len(strip_ansi(line)) <= width:
+        return line
+    out, visible, i = [], 0, 0
+    while i < len(line) and visible < width:
+        match = ANSI_RE.match(line, i)
+        if match:                      # an escape occupies no columns
+            out.append(match.group())
+            i = match.end()
+            continue
+        out.append(line[i])
+        visible += 1
+        i += 1
+    return "".join(out)
+
+
+def _wrap(text: str, width: int) -> list[str]:
+    """Hard-wrap a single logical line so no panel line ever exceeds the width."""
+    out, current = [], ""
+    for word in text.split():
+        candidate = f"{current} {word}".strip()
+        if len(strip_ansi(candidate)) > width and current:
+            out.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        out.append(current)
+    return out
 
 
 def _fmt(value, digits=1, suffix="", dash=DASH):
@@ -1037,19 +1089,22 @@ class History:
 
 def _power_block(gpu: GpuSample, hist: History, width: int, style: Style) -> list[str]:
     frac = None if gpu.watts is None or not gpu.pl1_watts else gpu.watts / gpu.pl1_watts
-    lines = [f"POWER  {_fmt(gpu.watts, 1, ' W'):>9}  {bar(frac or 0.0, max(10, width - 26), style)}"]
-    spark_w = max(6, min(24, width - 24))
-    lines.append(f"  /{_fmt(gpu.pl1_watts, 0, ' W')} PL1 · {_fmt(gpu.pl2_watts, 0, ' W')} PL2"
-                 f"   {sparkline(hist.power(f'GPU{gpu.index}'), spark_w, style)}")
-    return lines
+    label = f"POWER{_fmt(gpu.watts, 1, ' W'):>10}  "
+    spark_w = max(6, min(20, width - 28))
+    lines = [label + bar(frac or 0.0, max(6, width - len(label)), style)]
+    cap = f"  /{_fmt(gpu.pl1_watts, 0, ' W')} PL1 · {_fmt(gpu.pl2_watts, 0, ' W')} PL2   "
+    lines.append(cap + sparkline(hist.power(f"GPU{gpu.index}"), spark_w, style,
+                                 vmax=gpu.pl1_watts))
+    return [_clip(ln, width) for ln in lines]
 
 
 def _util_block(gpu: GpuSample, hist: History, width: int, style: Style) -> list[str]:
     engines = " ".join(f"{k}0 {_fmt(v, 0, '%'):>5}" for k, v in sorted(gpu.engine_pct.items()))
-    lines = [f"UTIL   {_fmt(gpu.util_pct, 0, '%'):>9}  "
-             f"{bar((gpu.util_pct or 0.0) / 100.0, max(10, width - 26), style)}"]
+    spark_w = max(8, min(20, width - 28))
+    lines = [f"UTIL {_fmt(gpu.util_pct, 0, '%'):>11}  "
+             f"{bar((gpu.util_pct or 0.0) / 100.0, max(10, width - 28), style)}"]
     lines.append(f"  {engines}")
-    lines.append(f"  {sparkline(hist.util(f'GPU{gpu.index}'), max(6, min(24, width - 24)), style)}")
+    lines.append(f"  {sparkline(hist.util(f'GPU{gpu.index}'), spark_w, style, vmax=100.0)}")
     return lines
 
 
@@ -1088,27 +1143,46 @@ def gpu_panel(gpu: GpuSample, hist: History, width: int, style: Style) -> list[s
               f"{'c6-derived' if gpu.util_source == 'c6' else gpu.util_source}]")
     lines = [style.paint(header, COLORS["bold"])]
 
-    if layout == "wide":
-        cols = [("POWER", _power_block(gpu, hist, width // 3 - 2, style)),
-                ("UTIL", _util_block(gpu, hist, width // 3 - 2, style)),
-                ("TEMP", _temp_block(gpu, width // 3 - 2, style, wide=True))]
-        height = max(len(c[1]) for c in cols)
+    # Build the gauge blocks for their candidate column widths and keep them
+    # side by side only if they genuinely fit; clipping a temperature bar in
+    # half to save a row is worse than stacking.
+    sep_raw = " │ "
+    sep = style.paint(sep_raw, COLORS["dim"])
+    sep_w = len(sep_raw)          # visible width: never count the ANSI escapes
+    usable = max(40, width - 4)
+    gauge_w = (usable - 2 * sep_w) * 42 // 100
+    temp_w = usable - 2 * sep_w - 2 * gauge_w
+    blocks = [_power_block(gpu, hist, gauge_w, style),
+              _util_block(gpu, hist, gauge_w, style),
+              _temp_block(gpu, temp_w, style, wide=True)]
+    needed = sum(max(len(strip_ansi(x)) for x in b) for b in blocks) + 2 * sep_w
+    side_by_side = layout == "wide" and needed <= width
+    if side_by_side:
+        height = max(len(block) for block in blocks)
+        widths = [max(len(strip_ansi(x)) for x in block) for block in blocks]
         for row in range(height):
-            parts = []
-            for _, block in cols:
-                cell = block[row] if row < len(block) else ""
-                parts.append(cell.ljust(width // 3 - 2)[:width // 3 - 2])
-            lines.append(" " + " ".join(p.rstrip() for p in parts).rstrip())
+            parts = [(block[row] if row < len(block) else "").ljust(col_w)
+                     for block, col_w in zip(blocks, widths)]
+            lines.append(" " + sep.join(parts).rstrip())
     else:
-        lines += _power_block(gpu, hist, width - 2, style)
-        lines += _util_block(gpu, hist, width - 2, style)
-        lines += _temp_block(gpu, width - 2, style)
+        lines += (_power_block(gpu, hist, width - 2, style)
+                  + _util_block(gpu, hist, width - 2, style)
+                  + _temp_block(gpu, width - 2, style, wide=False))
 
+    if any(len(strip_ansi(ln)) > width for ln in lines):   # never clip a gauge
+        lines = ([style.paint(f"{card}  {gpu.name}  {gpu.bdf}   [util: "
+                              f"{'c6-derived' if gpu.util_source == 'c6' else gpu.util_source}]",
+                              COLORS["bold"])]
+                 + _power_block(gpu, hist, width, style)
+                 + _util_block(gpu, hist, width, style)
+                 + _temp_block(gpu, width, style, wide=False))
     clk = gpu.clocks
-    lines.append(f"clocks act {_fmt(clk.act_mhz, 0, ' MHz', dash=DASH)} / req "
-                 f"{_fmt(clk.req_mhz, 0, ' MHz', dash=DASH)} "
-                 f"({_fmt(clk.min_mhz, 0, dash=DASH)}-{_fmt(clk.max_mhz, 0, dash=DASH)}, "
-                 f"rpn {_fmt(clk.rpn_mhz, 0, dash=DASH)})   fan {_fmt(gpu.fan_rpm, 0, ' RPM')}")
+    lines += _wrap(
+        f"clocks act {_fmt(clk.act_mhz, 0, ' MHz', dash=DASH)} / req "
+        f"{_fmt(clk.req_mhz, 0, ' MHz', dash=DASH)} "
+        f"({_fmt(clk.min_mhz, 0, dash=DASH)}-{_fmt(clk.max_mhz, 0, dash=DASH)}, "
+        f"rpn {_fmt(clk.rpn_mhz, 0, dash=DASH)})   fan {_fmt(gpu.fan_rpm, 0, ' RPM')}",
+        width)
 
     vfrac = None
     if gpu.vram_used_bytes is not None and gpu.vram_total_bytes:
@@ -1121,19 +1195,24 @@ def gpu_panel(gpu: GpuSample, hist: History, width: int, style: Style) -> list[s
         suffix = "Σ DRM clients, root sees all"
     else:
         suffix = "Σ visible clients, unprivileged — may be low"
-    lines.append(f"vram   {bar(vfrac or 0.0, 24, style)} "
+    lines.append(f"vram   {bar(vfrac or 0.0, min(24, max(6, width - 44)), style)} "
                  f"{_fmt(None if gpu.vram_used_bytes is None else gpu.vram_used_bytes / 2**30, 1)}"
                  f"/{_fmt(None if gpu.vram_total_bytes is None else gpu.vram_total_bytes / 2**30, 1)}"
-                 f" GiB  ({suffix})")
+                 f" GiB  ({suffix})"[:max(20, width)])
 
     reasons = gpu.throttle_reasons or ("none",)
-    lines.append(f"throttle: {','.join(reasons)}")
+    lines += _wrap(f"throttle: {','.join(reasons)}", width)
     if layout != "narrow":
         chans = [t for t in gpu.temps if t.label.startswith("vram_ch_")]
         if chans:
+            hottest = max((t for t in chans if t.celsius is not None),
+                          key=lambda t: t.celsius, default=None)
             cells = " ".join(_fmt(t.celsius, 0, dash="·") for t in chans)
-            lines.append(f"VRAM CH {cells} °C   (ch0→ch15)")
-    return lines
+            for chunk in _wrap(f"VRAM CH {cells} °C (ch0→ch15)", width):
+                lines.append(chunk)
+            if hottest is not None:
+                lines.append(f"  hottest {hottest.label} {_fmt(hottest.celsius, 0, '°C')}")
+    return [_clip(ln, width) for ln in lines]
 
 
 def process_table(procs, width: int, style: Style) -> list[str]:
@@ -1685,7 +1764,7 @@ class TuiRenderer:
                             sticky=self.sampler.watcher.sticky()).splitlines()
         self.out.write(HOME)
         for line in lines:
-            self.out.write(line[:width] + CLEAR_LINE + "\n")
+            self.out.write(_clip(line, width) + CLEAR_LINE + "\n")
         self.out.flush()
 
 

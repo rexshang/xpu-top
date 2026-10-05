@@ -1,4 +1,4 @@
-import ctypes, importlib.machinery, importlib.util, io, json, logging, os, pathlib, sys, unittest
+import ctypes, importlib.machinery, importlib.util, io, json, logging, os, pathlib, re, sys, unittest
 
 _loader = importlib.machinery.SourceFileLoader(
     "xpu_top", str(pathlib.Path(__file__).with_name("xpu-top"))
@@ -628,7 +628,8 @@ def sample_gpu(index=0, watts=38.4, util=7.0, util_source="pmu", online=True,
         temps = (xpu_top.Temp("pkg", 43.0, 100.0, 125.0, 60.0),
                  xpu_top.Temp("vram", 44.0, 105.0, 120.0, None),
                  xpu_top.Temp("mctrl", 33.0, 100.0, 125.0, None),
-                 xpu_top.Temp("pcie", 44.0, 100.0, 125.0, None))
+                 xpu_top.Temp("pcie", 44.0, 100.0, 125.0, None)) + tuple(
+            xpu_top.Temp(f"vram_ch_{i}", 36.0 + i, 105.0, 120.0, None) for i in range(16))
     return xpu_top.GpuSample(
         index=index, name="Intel Arc Pro B70", bdf="0000:05:00.0", tile=0,
         watts=watts, pl1_watts=230.0, pl2_watts=460.0, util_pct=util,
@@ -670,6 +671,31 @@ class TestBar(unittest.TestCase):
 
 
 class TestSparkline(unittest.TestCase):
+    def test_partial_history_is_right_aligned_not_left_grown(self):
+        s = xpu_top.Style(color=False, ascii_only=True)
+        one = xpu_top.sparkline([5.0], 10, s, vmax=10.0)
+        full = xpu_top.sparkline([5.0] * 10, 10, s, vmax=10.0)
+        self.assertEqual(len(one), 10)
+        self.assertEqual(one[9], full[-1])               # newest sample at the right
+        self.assertEqual(set(one[:9]), {" "})            # ...and no left-side growth
+        self.assertEqual(full[-1], one[9])               # once full, the shape is stable
+
+    def test_scaled_to_a_stable_maximum_not_the_window(self):
+        # a window-scaled sparkline turns noise into a fake trend
+        s = xpu_top.Style(color=False, ascii_only=True)
+        alone = xpu_top.sparkline([5.0], 3, s, vmax=10.0)[-1]
+        among_noisy = [c for c in xpu_top.sparkline([1.0, 9.0, 5.0], 3, s, vmax=10.0)]
+        self.assertEqual(among_noisy[-1], alone)          # same value, same glyph
+        self.assertNotEqual(among_noisy[0], among_noisy[-1])
+        at_max = xpu_top.sparkline([10.0], 1, s, vmax=10.0)
+        self.assertEqual(at_max, "#")                    # full scale = full glyph
+        above = xpu_top.sparkline([20.0], 1, s, vmax=10.0)
+        self.assertEqual(above, at_max)                  # clamped, not a taller bar
+
+    def test_vmax_none_keeps_autoscale(self):
+        s = xpu_top.Style(color=False, ascii_only=True)
+        self.assertEqual(len(xpu_top.sparkline([1.0, 2.0, 3.0], 3, s)), 3)
+
     def test_flat_series_renders_flat(self):
         s = xpu_top.Style(color=False, ascii_only=True)
         self.assertTrue(set(xpu_top.sparkline([5, 5, 5, 5], 4, s)) <= set(".:-=+*#"))
@@ -685,6 +711,63 @@ class TestRenderOnce(unittest.TestCase):
         self.assertIn("\u2014", out)
         self.assertNotIn("0.0 W", out)
         self.assertNotIn(" 0.0%", out)
+
+    def test_panel_never_emits_a_line_wider_than_the_width(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        for color in (False, True):
+            style = xpu_top.Style(color=color, ascii_only=False)
+            for width in (60, 80, 100, 120, 160, 200):
+                panel = xpu_top.gpu_panel(sample_gpu(), xpu_top.History(), width, style)
+                for line in panel:
+                    self.assertLessEqual(len(xpu_top.strip_ansi(line)), width,
+                                         f"width={width} colour={color}: {line!r}")
+                for line in panel:                # no half-written escape codes
+                    self.assertIsNone(re.search(r"\x1b\[[0-9;?]*$", line), repr(line))
+                text = "\n".join(panel)
+                self.assertIn("100°C", text, f"pkg limit lost at width {width}")
+                self.assertIn("43°C", text, f"pkg value lost at width {width}")
+
+    def test_wide_layout_does_not_clip_the_temperature_column(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        style = xpu_top.Style(color=False, ascii_only=True)
+        for width in (100, 120, 140, 160):
+            out = xpu_top.render_once(snap, xpu_top.History(), None, width, style)
+            self.assertIn("100°C", out, f"pkg limit clipped at width {width}")
+            self.assertIn("hottest vram_ch_15", out, f"channel note clipped at {width}")
+
+    def test_narrow_terminals_fall_back_to_stacked_layout(self):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        style = xpu_top.Style(color=False, ascii_only=True)
+        wide = xpu_top.render_once(snap, xpu_top.History(), None, 140, style)
+        self.assertIn("│", wide)                   # roomy: columns side by side
+        for narrow in (100, 80):
+            out = xpu_top.render_once(snap, xpu_top.History(), None, narrow, style)
+            self.assertNotIn("│", out, f"width {narrow} should stack, not clip")
+            self.assertIn("100°C", out)
+
+    def test_gauge_columns_are_visually_separated(self):
+        # a sparkline butting against the temperature column read as its bar
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        style = xpu_top.Style(color=False, ascii_only=True)
+        lines = xpu_top.render_once(snap, xpu_top.History(), None, 140,
+                                    style).splitlines()
+        gauge = [ln for ln in lines if "│" in ln]
+        self.assertTrue(gauge, "wide layout must separate the gauge columns")
+        self.assertTrue(any("vram" in ln and "│" in ln for ln in gauge),
+                        "the temperature column must sit in its own separated cell")
+
+    def test_two_identical_samples_render_identical_lines(self):
+        # the user's report: bars creeping up every second with no data change
+        style = xpu_top.Style(color=False, ascii_only=True)
+        first = xpu_top.render_once(*self._pair(), 100, style)
+        second = xpu_top.render_once(*self._pair(), 100, style)
+        self.assertEqual(first, second)
+
+    def _pair(self):
+        hist = xpu_top.History()
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        hist.push(snap)
+        return snap, hist, None
 
     def test_panel_contains_provenance_tags(self):
         self.assertIn("[util: pmu]", render(util_source="pmu"))

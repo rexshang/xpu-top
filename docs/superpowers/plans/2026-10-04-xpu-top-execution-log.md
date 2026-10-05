@@ -81,3 +81,32 @@ Final: Ruling: sticky lines are a render-time argument, not a Snapshot field —
 Final: minor (deferred): Sampler.last_events grows without bound over a long session.
 Final: minor (deferred): the wide 3-column layout squeezes sparklines to a few cells; a narrow-stacked default might read better on a 100-col terminal.
 Final: minor (deferred): --csv is untested against real cards beyond a header/row-count check.
+
+## Bug fix — sparklines read as growing bars next to vram/mctrl (user report)
+
+User: "the bar before 'vram' and 'mctrl' seems to grow every second until it maxes out".
+
+Root cause: in the 3-column wide layout the power/util **sparklines** (rolling N-sample
+history) left-aligned, so they visibly grew from the left each tick and, in the narrow
+gap before the temperature column, looked like a bar belonging to vram/mctrl. Scaling
+was also window-relative (min/max of the window), amplifying noise.
+
+Fix:
+- sparklines right-align (newest sample at the right, `.` padding at the left) — the
+  occupied width is constant; identical samples render identical lines
+- power scales to the card's PL1 budget, util to 100%, so the glyph is a stable
+  function of the value (tests: no fake trends, no creeping)
+- the three gauge columns are separated by `│` in the wide layout, so nothing outside
+  a column can read as part of it
+- the wide layout is only used when all three columns *fit*; below that it stacks
+  instead of clipping a temperature bar in half (the separator width is now measured
+  on the visible string, not the ANSI-escaped one — escapes are zero-width columns)
+- safety net: a panel never emits a line wider than its width; if it did, it
+  rebuilds stacked. Clipping is ANSI-aware (no half-written escape codes at line ends)
+- the VRAM-CH row is word-wrapped and its "hottest channel" note moved off the row
+  so a narrow temp column truncates the channel strip, never the hottest-channel line
+
+Verified live over a pty at 160/120/100/80/60 columns: side-by-side at ≥~118, stacked
+below, zero lines wider than the terminal at any width, temps always visible with
+values + bar + limit. 134 tests pass (was 123; 11 new: right-alignment, stable
+scaling, separators, no-clip at 5 widths × 2 colour modes, wrap/overflow regressions).
