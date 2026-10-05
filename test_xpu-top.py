@@ -1,4 +1,4 @@
-import ctypes, importlib.machinery, importlib.util, json, logging, os, pathlib, sys, unittest
+import ctypes, importlib.machinery, importlib.util, io, json, logging, os, pathlib, sys, unittest
 
 _loader = importlib.machinery.SourceFileLoader(
     "xpu_top", str(pathlib.Path(__file__).with_name("xpu-top"))
@@ -983,15 +983,21 @@ class FakeSampler:
 
 
 class FakeStdin:
-    def __init__(self, keys=()):
+    """Text-mode stdin, like the real sys.stdin."""
+
+    def __init__(self, keys=(), binary=False):
         self.keys = list(keys)
+        self.binary = binary
         self.isatty = lambda: True
 
     def fileno(self):
         raise OSError("no fileno in test")
 
     def read(self, n):
-        return self.keys.pop(0).encode() if self.keys else b""
+        if not self.keys:
+            return b"" if self.binary else ""
+        key = self.keys.pop(0)
+        return key.encode() if self.binary else key
 
 
 class TestHandleKey(unittest.TestCase):
@@ -1052,7 +1058,6 @@ class TestTuiRenderer(unittest.TestCase):
         return xpu_top.Snapshot(1.0, "w", (gpu,), (), ())
 
     def test_card_vanishing_marks_panel_offline(self):
-        import io
         out = io.StringIO()
         r = xpu_top.TuiRenderer(FakeSampler([self._snap(), self._snap(False, "ENOENT")]),
                                 xpu_top.Style(False, True), 0.01, out=out,
@@ -1074,6 +1079,15 @@ class TestTuiRenderer(unittest.TestCase):
         written = out.getvalue()
         self.assertIn("\x1b[?1049l", written)     # leave alt screen
         self.assertIn("\x1b[?25h", written)       # show cursor
+
+    def test_keys_work_with_text_mode_stdin(self):
+        # sys.stdin.read() returns str, not bytes: the key loop must cope
+        for binary in (False, True):
+            sampler = FakeSampler([self._snap()])
+            out = io.StringIO()
+            r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
+                                    inp=FakeStdin(["q"], binary=binary), max_frames=2)
+            self.assertEqual(r.run(), 0)
 
     def test_pause_stops_sampling(self):
         import io

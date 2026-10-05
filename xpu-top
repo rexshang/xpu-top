@@ -1560,10 +1560,14 @@ class TuiRenderer:
             pass
 
     def _read_key(self) -> str:
+        # sys.stdin is a text stream (str); a piped binary stream gives bytes
         try:
-            return self.inp.read(1).decode(errors="replace")
+            key = self.inp.read(1)
         except (OSError, ValueError):
             return ""
+        if isinstance(key, bytes):
+            return key.decode(errors="replace")
+        return key
 
     # -- frame loop ----------------------------------------------------
     def _sorted_gpus(self, snap: Snapshot) -> tuple:
