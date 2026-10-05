@@ -964,6 +964,65 @@ class TestResolveNames(unittest.TestCase):
         self.assertEqual(names[0], "Intel(R) Arc(TM) Pro B70")
 
 
+    def test_names_are_keyed_by_xpu_smi_position_not_sysfs_order(self):
+        # sysfs indices arrive in cardN order (here reversed vs PCI); the
+        # returned keys must still be xpu-smi (PCI position) ids
+        out = ("|   0  Intel(R) Arc(TM) Pro B  Off  |   29856MiB / 32656MiB |\n"
+               "|   1  Intel(R) Arc(TM) Pro A  Off  |   29856MiB / 32656MiB |\n")
+        names = xpu_top.resolve_gpu_names([1, 0], runner=lambda a, **k: type(
+            "R", (), {"stdout": out, "returncode": 0})())
+        self.assertEqual(names.get(0), "Intel(R) Arc(TM) Pro B70")
+        self.assertEqual(names.get(1), "Intel(R) Arc(TM) Pro A")
+
+
+class TestPciOrderReindex(unittest.TestCase):
+    """Display positions follow PCI bus order; sysfs cardN order may differ.
+
+    Regression: card0 owned the HIGH bus address on the dual-B70 box, so the
+    old code (no-op reindex) showed card0's data under the low-BDF label.
+    """
+
+    def setUp(self):
+        import shutil, tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        build_fake_sysfs(self.root)
+        for idx, bdf in ((0, "0000:09:00.0"), (1, "0000:05:00.0")):
+            dev = self.root / f"card{idx}" / "device"
+            target = self.root / "pci" / bdf
+            shutil.move(str(dev), str(target))
+            dev.symlink_to(target)
+        # distinguishable markers per physical card
+        (self.root / "pci" / "0000:09:00.0" / "hwmon" / "hwmon0" / "temp2_input").write_text("50000\n")
+        (self.root / "pci" / "0000:05:00.0" / "hwmon" / "hwmon1" / "temp2_input").write_text("70000\n")
+        (self.root / "pci" / "0000:05:00.0" / "tile0" / "gt0" / "gtidle" / "idle_residency_ms").write_text("0\n")
+
+    def _reindexed_source(self):
+        sysfs = xpu_top.SysfsSource(root=self.root)
+        for position, (bdf, index) in enumerate(sorted((sysfs._bdf(i) or "", i)
+                                                        for i in sysfs.indices())):
+            sysfs.reindex(position, index)
+        return sysfs
+
+    def test_display_zero_is_low_bdf_card_after_reindex(self):
+        sysfs = self._reindexed_source()
+        meters0, meters1 = xpu_top.CardMeters(), xpu_top.CardMeters()
+        sysfs.sample(0, meters0, 10.0)
+        sysfs.sample(1, meters1, 10.0)
+        (self.root / "pci" / "0000:05:00.0" / "tile0" / "gt0" / "gtidle" / "idle_residency_ms").write_text("1000\n")
+        gpu0 = sysfs.sample(0, meters0, 12.0)
+        gpu1 = sysfs.sample(1, meters1, 12.0)
+        self.assertEqual(gpu0.bdf, "0000:05:00.0")
+        self.assertEqual(gpu1.bdf, "0000:09:00.0")
+        t0 = {t.label: t for t in gpu0.temps}
+        t1 = {t.label: t for t in gpu1.temps}
+        self.assertAlmostEqual(t0["pkg"].celsius, 70.0)
+        self.assertAlmostEqual(t1["pkg"].celsius, 50.0)
+        self.assertAlmostEqual(gpu0.c6_idle_pct, 50.0)   # 1000 ms of idle over 2 s
+        self.assertAlmostEqual(gpu1.c6_idle_pct, 0.0)
+
+
 class TestResolveVramTotals(unittest.TestCase):
     def test_real_xpu_smi_shape_is_parsed(self):
         out = ("+----------------------------------------------+\n"

@@ -213,6 +213,8 @@ class SysfsSource:
         self._names: dict[int, str] = {}
         self._bdfs: dict[int, str | None] = {}
         self.names: dict[int, str] = {}
+        # display index -> sysfs card index (identity until reindexed)
+        self.card_of: dict[int, int] = {}
         self._static: dict[tuple[int, str], str | None] = {}
         self._attrs: dict[int, dict[str, str]] = {}
         self._channel_temps: dict[int, tuple[Temp, ...]] = {}
@@ -229,13 +231,14 @@ class SysfsSource:
                 found.append(int(m.group(1)))
         return sorted(found)
 
-    def _attr_table(self, index: int) -> dict[str, str]:
-        """key -> absolute path string, built once per card."""
-        table = self._attrs.get(index)
+    def _attr_table(self, card: int) -> dict[str, str]:
+        """key -> absolute path string, built once per card (keyed by sysfs
+        card index; display indices are translated before entering)."""
+        table = self._attrs.get(card)
         if table is not None:
             return table
-        hw = str(self.hwmon_dir(index))
-        dev = f"{self.root}/card{index}/device"
+        hw = str(self.hwmon_dir(card))
+        dev = f"{self.root}/card{card}/device"
         gt = f"{dev}/{self.tile}/gt0"
         table = {"energy1": f"{hw}/energy1_input",
                  "power1_cap": f"{hw}/power1_cap",
@@ -252,55 +255,55 @@ class SysfsSource:
             table[f"temp{n}_crit"] = f"{hw}/temp{n}_crit"
             table[f"temp{n}_emergency"] = f"{hw}/temp{n}_emergency"
             table[f"temp{n}_max"] = f"{hw}/temp{n}_max"
-        self._attrs[index] = table
+        self._attrs[card] = table
         return table
 
-    def hwmon_dir(self, index: int) -> Path:
-        cached = self._hwmon.get(index)
+    def hwmon_dir(self, card: int) -> Path:
+        cached = self._hwmon.get(card)
         if cached is not None and cached.is_dir():
             return cached
-        self._hwmon.pop(index, None)
-        matches = sorted((self.root / f"card{index}" / "device" / "hwmon").glob("hwmon*"))
+        self._hwmon.pop(card, None)
+        matches = sorted((self.root / f"card{card}" / "device" / "hwmon").glob("hwmon*"))
         if not matches:
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT),
-                                    f"card{index} hwmon")
+                                    f"card{card} hwmon")
         hw = matches[0]
         if not hw.is_dir():  # card removed since discovery
-            self._hwmon.pop(index, None)
+            self._hwmon.pop(card, None)
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(hw))
-        self._hwmon[index] = hw
+        self._hwmon[card] = hw
         return hw
 
     # -- retained-fd reads ---------------------------------------------
-    def _read(self, index: int, key: str, path) -> str | None:
+    def _read(self, card: int, key: str, path) -> str | None:
         if _is_static(key):
-            cached = self._static.get((index, key), _MISSING)
+            cached = self._static.get((card, key), _MISSING)
             if cached is not _MISSING:
                 return cached
-            value = self._read_uncached(index, key, str(path))
-            self._static[(index, key)] = value
+            value = self._read_uncached(card, key, str(path))
+            self._static[(card, key)] = value
             return value
-        return self._read_uncached(index, key, str(path))
+        return self._read_uncached(card, key, str(path))
 
-    def _read_uncached(self, index: int, key: str, path: str) -> str | None:
+    def _read_uncached(self, card: int, key: str, path: str) -> str | None:
         """Read through a retained fd, re-opening if the file behind it changed.
 
         A cached descriptor keeps working after its file is unlinked or
         rewritten, which would show the monitor stale numbers after a driver
         reload; stat/fstat on every read keeps that honest for ~20 us/tick.
         """
-        fd = self._fds.get((index, key))
+        fd = self._fds.get((card, key))
         try:
             if fd is not None:
                 st = os.stat(path)
                 fst = os.fstat(fd)
                 if (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
                     os.close(fd)
-                    self._fds.pop((index, key), None)
+                    self._fds.pop((card, key), None)
                     fd = None
             if fd is None:
                 fd = os.open(path, os.O_RDONLY)
-                self._fds[(index, key)] = fd
+                self._fds[(card, key)] = fd
             else:
                 os.lseek(fd, 0, os.SEEK_SET)
             return os.read(fd, 64).decode(errors="replace").strip()
@@ -311,11 +314,11 @@ class SysfsSource:
                     os.close(fd)
                 except OSError:
                     pass
-                self._fds.pop((index, key), None)
+                self._fds.pop((card, key), None)
             return None
 
-    def _int(self, index: int, key: str, path) -> int | None:
-        text = self._read(index, key, path)
+    def _int(self, card: int, key: str, path) -> int | None:
+        text = self._read(card, key, path)
         if text is None:
             return None
         try:
@@ -323,40 +326,41 @@ class SysfsSource:
         except ValueError:
             return None
 
-    def _millis(self, index: int, key: str, path) -> float | None:
-        raw = self._int(index, key, path)
+    def _millis(self, card: int, key: str, path) -> float | None:
+        raw = self._int(card, key, path)
         return None if raw is None else raw / 1000.0
 
     # -- sampling ------------------------------------------------------
     def sample(self, index: int, meters: CardMeters, t: float) -> GpuSample:
+        card = self._card(index)   # display index -> sysfs card index
         try:
-            hw = self.hwmon_dir(index)
+            hw = self.hwmon_dir(card)
         except (FileNotFoundError, OSError) as exc:
             return self._offline(index, meters, t, exc)
 
-        attrs = self._attr_table(index)
-        energy = self._int(index, "energy1", attrs["energy1"])
+        attrs = self._attr_table(card)
+        energy = self._int(card, "energy1", attrs["energy1"])
         watts = meters.energy.update(energy, t)
         if watts is not None:
             watts /= 1e6  # uJ/s -> W
 
-        c6_raw = self._int(index, "c6", attrs["c6"])
+        c6_raw = self._int(card, "c6", attrs["c6"])
         c6_rate = meters.c6.update(c6_raw, t)
         c6_idle_pct = None if c6_rate is None else c6_rate * 100.0 / 1000.0
 
-        pl1 = self._int(index, "power1_cap", attrs["power1_cap"])
-        pl2 = self._int(index, "power1_crit", attrs["power1_crit"])
+        pl1 = self._int(card, "power1_cap", attrs["power1_cap"])
+        pl2 = self._int(card, "power1_crit", attrs["power1_crit"])
 
         clocks = Clocks(
-            act_mhz=self._int(index, "act_freq", attrs["act_freq"]),
-            req_mhz=self._int(index, "cur_freq", attrs["cur_freq"]),
-            min_mhz=self._int(index, "min_freq", attrs["min_freq"]),
-            max_mhz=self._int(index, "max_freq", attrs["max_freq"]),
-            rpn_mhz=self._int(index, "rpn_freq", attrs["rpn_freq"]),
-            rp0_mhz=self._int(index, "rp0_freq", attrs["rp0_freq"]),
+            act_mhz=self._int(card, "act_freq", attrs["act_freq"]),
+            req_mhz=self._int(card, "cur_freq", attrs["cur_freq"]),
+            min_mhz=self._int(card, "min_freq", attrs["min_freq"]),
+            max_mhz=self._int(card, "max_freq", attrs["max_freq"]),
+            rpn_mhz=self._int(card, "rpn_freq", attrs["rpn_freq"]),
+            rp0_mhz=self._int(card, "rp0_freq", attrs["rp0_freq"]),
         )
 
-        raw_reasons = self._read(index, "throttle_reasons", attrs["throttle_reasons"])
+        raw_reasons = self._read(card, "throttle_reasons", attrs["throttle_reasons"])
         reasons = tuple(r for r in (
             s.removeprefix("reason_").strip()
             for s in (raw_reasons or "").split(",")
@@ -373,10 +377,10 @@ class SysfsSource:
             util_pct=None,
             util_source="none",
             engine_pct={},
-            temps=self._temps(index, attrs),
+            temps=self._temps(card, attrs),
             clocks=clocks,
             throttle_reasons=reasons,
-            fan_rpm=self._int(index, "fan1", attrs["fan1"]),
+            fan_rpm=self._int(card, "fan1", attrs["fan1"]),
             vram_used_bytes=None,
             vram_total_bytes=None,
             vram_source="unavailable",
@@ -388,7 +392,7 @@ class SysfsSource:
     def _offline(self, index: int, meters: CardMeters, t: float, exc: Exception) -> GpuSample:
         code = errno.errorcode.get(getattr(exc, "errno", None) or 0, type(exc).__name__)
         return GpuSample(
-            index=index, name=f"GPU{index}", bdf=self._bdf(index) or f"card{index}", tile=0,
+            index=index, name=f"GPU{index}", bdf=self._bdf(index) or f"card{self._card(index)}", tile=0,
             watts=None, pl1_watts=None, pl2_watts=None, util_pct=None, util_source="none",
             engine_pct={}, temps=(), clocks=Clocks(None, None, None, None, None, None),
             throttle_reasons=(), fan_rpm=None, vram_used_bytes=None, vram_total_bytes=None,
@@ -396,71 +400,80 @@ class SysfsSource:
         )
 
     def reindex(self, display_index: int, sysfs_index: int | None = None) -> None:
-        """Map a display index (PCI order) onto the sysfs card index."""
+        """Map a display index (PCI order) onto the sysfs card index.
+
+        All internal caches are keyed by sysfs card index and translated
+        through card_of at the lookup boundary, so the mapping itself is the
+        whole remap — no per-entry moves, which would be lossy under a swap.
+        """
         src = sysfs_index if sysfs_index is not None else display_index
-        for attr in ("_fds", "_attrs", "_static", "_channel_temps", "_channel_ticks"):
-            table = getattr(self, attr)
-            for key in [k for k in table if k[0] == src]:
-                table[(display_index,) + tuple(key[1:])] = table.pop(key)
-        self._names[display_index] = self._resolve_name(src)
+        self.card_of[display_index] = src
+        self._names[src] = self._resolve_name(src)
+
+    def _card(self, index: int) -> int:
+        """Sysfs card index backing a display index (identity until reindexed)."""
+        return self.card_of.get(index, index)
 
     def _resolve_name(self, index: int) -> str:
+        # index is a raw sysfs card index, never a display index
         uevent = read_text(self.root / f"card{index}" / "device" / "uevent") or ""
         return "Intel Arc GPU (xe)" if "DRIVER=xe" in uevent else "Intel GPU"
 
     def _name(self, index: int) -> str:
-        cached = self.names.get(index) or self._names.get(index)
+        card = self._card(index)
+        cached = self.names.get(index) or self._names.get(card)
         if cached is not None:
             return cached
         name = "Intel GPU"
-        uevent = self.root / f"card{index}" / "device" / "uevent"
+        uevent = self.root / f"card{card}" / "device" / "uevent"
         if read_text(uevent) and "DRIVER=xe" in read_text(uevent):
             name = "Intel Arc GPU (xe)"
-        self._names[index] = name
+        self._names[card] = name
         return name
 
     def _bdf(self, index: int) -> str | None:
-        if index in self._bdfs:
-            return self._bdfs[index]
-        link = self.root / f"card{index}" / "device"
+        card = self._card(index)
+        if card in self._bdfs:
+            return self._bdfs[card]
+        link = self.root / f"card{card}" / "device"
         try:
             value: str | None = os.path.basename(os.path.realpath(link))
         except OSError:
             value = None
-        self._bdfs[index] = value
+        self._bdfs[card] = value
         return value
 
     CHANNEL_EVERY = 10
 
-    def _channel_due(self, index: int) -> bool:
-        ticks = self._channel_ticks.get(index, 0) + 1
-        self._channel_ticks[index] = ticks
+    def _channel_due(self, card: int) -> bool:
+        ticks = self._channel_ticks.get(card, 0) + 1
+        self._channel_ticks[card] = ticks
         return ticks % self.CHANNEL_EVERY == 1
 
-    def _temps(self, index: int, attrs: dict[str, str]) -> tuple[Temp, ...]:
+    def _temps(self, card: int, attrs: dict[str, str]) -> tuple[Temp, ...]:
         """pkg/vram/mctrl/pcie every tick; the 16 per-channel sensors are swept
         every CHANNEL_EVERY ticks and their finished Temps reused as-is, so the
         steady-tick cost is four reads instead of eighty."""
         primary = [Temp(
-            label=self._read(index, f"temp{n}_label", attrs[f"temp{n}_label"]) or f"temp{n}",
-            celsius=self._millis(index, f"temp{n}_input", attrs[f"temp{n}_input"]),
-            crit=self._millis(index, f"temp{n}_crit", attrs[f"temp{n}_crit"]),
-            emergency=self._millis(index, f"temp{n}_emergency", attrs[f"temp{n}_emergency"]),
-            advisory_max=(self._millis(index, "temp2_max", attrs["temp2_max"])
+            label=self._read(card, f"temp{n}_label", attrs[f"temp{n}_label"]) or f"temp{n}",
+            celsius=self._millis(card, f"temp{n}_input", attrs[f"temp{n}_input"]),
+            crit=self._millis(card, f"temp{n}_crit", attrs[f"temp{n}_crit"]),
+            emergency=self._millis(card, f"temp{n}_emergency", attrs[f"temp{n}_emergency"]),
+            advisory_max=(self._millis(card, "temp2_max", attrs["temp2_max"])
                           if n == 2 else None),
         ) for n in (2, 3, 4, 5)]
 
-        sweep = self._channel_due(index)      # always counted, so first-call
-        cached = self._channel_temps.get(index)   # priming counts as tick 1
+        sweep = self._channel_due(card)      # always counted, so first-call
+        cached = self._channel_temps.get(card)   # priming counts as tick 1
         if sweep or cached is None:
             cached = tuple(Temp(
-                label=self._read(index, f"temp{n}_label", attrs[f"temp{n}_label"]) or f"temp{n}",
-                celsius=self._millis(index, f"temp{n}_input", attrs[f"temp{n}_input"]),
-                crit=self._millis(index, f"temp{n}_crit", attrs[f"temp{n}_crit"]),
-                emergency=self._millis(index, f"temp{n}_emergency", attrs[f"temp{n}_emergency"]),
+                label=self._read(card, f"temp{n}_label", attrs[f"temp{n}_label"]) or f"temp{n}",
+                celsius=self._millis(card, f"temp{n}_input", attrs[f"temp{n}_input"]),
+                crit=self._millis(card, f"temp{n}_crit", attrs[f"temp{n}_crit"]),
+                emergency=self._millis(card, f"temp{n}_emergency", attrs[f"temp{n}_emergency"]),
                 advisory_max=None,
             ) for n in range(6, 22))
-            self._channel_temps[index] = cached
+            self._channel_temps[card] = cached
         return tuple(primary) + cached
 
 PERF_EVENT_OPEN = 298  # x86_64 syscall number
@@ -1481,13 +1494,13 @@ def build_sampler_from_args(args: argparse.Namespace) -> Sampler:
     indices = sysfs.indices()
     names = resolve_gpu_names(indices)
     sysfs.names = names
+    # stable numbering by PCI order, like xpu-smi; cardN order may differ
     pairs = sorted((sysfs._bdf(i) or "", i) for i in indices)
     cards = {}
     pmu = {}
     for position, (bdf, index) in enumerate(pairs):
-        index = position          # stable numbering by PCI order, like xpu-smi
-        cards[index] = bdf
-        sysfs.reindex(index)
+        cards[position] = bdf
+        sysfs.reindex(position, index)
         if bdf:
             try:
                 pmu[index] = PmuSource(bdf, root=Path(args.pmu_root))
@@ -1797,7 +1810,7 @@ def _energy_total(sampler: Sampler) -> int:
     total = 0
     for index in sorted(sampler.cards):
         try:
-            total += read_int(sampler.sysfs.hwmon_dir(index) / "energy1_input") or 0
+            total += read_int(sampler.sysfs.hwmon_dir(sampler.sysfs._card(index)) / "energy1_input") or 0
         except OSError:
             continue
     return total
