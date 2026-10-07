@@ -1100,54 +1100,72 @@ class History:
         self.peaks.clear()
 
 
-def _power_block(gpu: GpuSample, hist: History, width: int, style: Style) -> list[str]:
-    frac = None if gpu.watts is None or not gpu.pl1_watts else gpu.watts / gpu.pl1_watts
-    label = f"POWER{_fmt(gpu.watts, 1, ' W'):>10}  "
-    spark_w = max(6, min(20, width - 28))
-    lines = [label + bar(frac or 0.0, max(6, width - len(label)), style)]
-    cap = f"  /{_fmt(gpu.pl1_watts, 0, ' W')} PL1 · {_fmt(gpu.pl2_watts, 0, ' W')} PL2   "
-    lines.append(cap + sparkline(hist.power(f"GPU{gpu.index}"), spark_w, style,
-                                 vmax=gpu.pl1_watts))
-    return [_clip(ln, width) for ln in lines]
+LABEL_W, VALUE_W, LIMIT_W = 6, 9, 11          # shared row grammar: label | value | bar | limit
 
 
-def _util_block(gpu: GpuSample, hist: History, width: int, style: Style) -> list[str]:
-    engines = " ".join(f"{k}0 {_fmt(v, 0, '%'):>5}" for k, v in sorted(gpu.engine_pct.items()))
-    spark_w = max(8, min(20, width - 28))
-    lines = [f"UTIL {_fmt(gpu.util_pct, 0, '%'):>11}  "
-             f"{bar((gpu.util_pct or 0.0) / 100.0, max(10, width - 28), style)}"]
-    lines.append(f"  {engines}")
-    lines.append(f"  {sparkline(hist.util(f'GPU{gpu.index}'), spark_w, style, vmax=100.0)}")
-    return lines
+def _gauge_row(label: str, value: str, frac, limit: str, width: int, style: Style,
+                bar_frac: bool = True, paint_code: str | None = None, spark: str = "") -> str:
+    """One aligned row: label(6) + right-aligned value(9) + flexible bar + limit(11).
+
+    Both columns share the same offsets, so bars line up vertically across the
+    separator. paint_code colours the whole row (temps); None leaves it plain.
+    """
+    if frac is None:
+        frac = 0.0
+    bar_w = max(6, width - LABEL_W - VALUE_W - 2 - LIMIT_W - len(spark))
+    body = (f"{label:<{LABEL_W}}{value:>{VALUE_W}} "
+            + (bar(frac, bar_w, style, hot=paint_code is not None) if bar_frac else " " * bar_w) + " "
+            + f"{limit:<{LIMIT_W}}")
+    if paint_code:
+        body = style.paint(body.rstrip(), paint_code)
+    return _clip(body + spark, width)
 
 
-def _temp_block(gpu: GpuSample, width: int, style: Style, wide: bool = False) -> list[str]:
-    lines = []
+def _left_block(gpu: GpuSample, hist: History, width: int, style: Style,
+                show_spark: bool = True) -> list[str]:
+    """Column 1: power, util, vram, clocks, fan — one row each, same grammar."""
+    clk = gpu.clocks
+    spark = (lambda vals, vmax: (sparkline(vals, max(6, width - LABEL_W - VALUE_W - 2 - LIMIT_W - 18), style, vmax=vmax)
+                               if show_spark else ""))
+    rows = [
+        _gauge_row("power", _fmt(gpu.watts, 1, " W"),
+                   None if gpu.watts is None or not gpu.pl1_watts else gpu.watts / gpu.pl1_watts,
+                   _fmt(gpu.pl1_watts, 0, "/") + _fmt(gpu.pl2_watts, 0, " W"),
+                   width, style, spark=spark(hist.power(f"GPU{gpu.index}"), gpu.pl1_watts)),
+        _gauge_row("util", _fmt(gpu.util_pct, 0, " %"),
+                   None if gpu.util_pct is None else gpu.util_pct / 100.0,
+                   "100 %", width, style, spark=spark(hist.util(f"GPU{gpu.index}"), 100.0)),
+    ]
+    vfrac = None
+    if gpu.vram_used_bytes is not None and gpu.vram_total_bytes:
+        vfrac = gpu.vram_used_bytes / gpu.vram_total_bytes
+    rows.append(_gauge_row("vram",
+                           _fmt(None if gpu.vram_used_bytes is None else gpu.vram_used_bytes / 2**30, 1, " GiB"),
+                           vfrac,
+                           _fmt(None if gpu.vram_total_bytes is None else gpu.vram_total_bytes / 2**30, 1, " GiB"),
+                           width, style))
+    rows.append(_gauge_row("clk", _fmt(clk.act_mhz, 0, " MHz"),
+                           None if clk.act_mhz is None or not clk.max_mhz else clk.act_mhz / clk.max_mhz,
+                           _fmt(clk.max_mhz, 0, " MHz"), width, style))
+    rows.append(_gauge_row("fan", _fmt(gpu.fan_rpm, 0, " RPM"), None, "", width, style, bar_frac=False))
+    return rows
+
+
+def _temp_block(gpu: GpuSample, width: int, style: Style) -> list[str]:
+    """Column 2: primary sensors, same row grammar so bars align with column 1."""
+    rows = []
     for temp in gpu.temps:
         if temp.label.startswith("vram_ch_"):
             continue
-        frac = None if temp.celsius is None or not temp.crit else temp.celsius / temp.crit
-        marker = ""
-        if temp.advisory_max and temp.crit:
-            marker = " °"          # Intel's advisory package maximum
-        body = bar(frac or 0.0, max(8, width - 30), style)
-        lines.append(style.paint(
-            f"{temp.label:<6}{_fmt(temp.celsius, 0, '°C'):>6}  {body} "
-            f"{_fmt(temp.crit, 0, '°C')}{marker}", _temp_color(temp)))
-    rest = [] if wide else [f"{t.label} {_fmt(t.celsius, 0, '°C')}" for t in gpu.temps
-                           if t.label in ("mctrl", "pcie")]
-    chans = [t for t in gpu.temps if t.label.startswith("vram_ch_")]
-    if chans:
-        hottest = max((t for t in chans if t.celsius is not None),
-                      key=lambda t: t.celsius, default=None)
-        if hottest:
-            rest.append(f"hottest {hottest.label} {_fmt(hottest.celsius, 0, '°C')}")
-    if rest:
-        lines.append("  " + "  ".join(rest))
-    return lines
+        marker = " °" if (temp.advisory_max and temp.crit) else ""   # Intel's advisory package maximum
+        rows.append(_gauge_row(temp.label, _fmt(temp.celsius, 0, "°C"),
+                               None if temp.celsius is None or not temp.crit else temp.celsius / temp.crit,
+                               _fmt(temp.crit, 0, "°C") + marker,
+                               width, style, paint_code=_temp_color(temp)))
+    return rows
 
 
-def gpu_panel(gpu: GpuSample, hist: History, width: int, style: Style) -> list[str]:
+def gpu_panel(gpu: GpuSample, hist: History, width: int, style: Style, show_spark: bool = True) -> list[str]:
     card = f"GPU{gpu.index}"
     if not gpu.online:
         return [style.paint(f"{card} OFFLINE:{gpu.error or 'unknown'}", COLORS["red"])]
@@ -1156,85 +1174,53 @@ def gpu_panel(gpu: GpuSample, hist: History, width: int, style: Style) -> list[s
               f"{'c6-derived' if gpu.util_source == 'c6' else gpu.util_source}]")
     lines = [style.paint(header, COLORS["bold"])]
 
-    # Build the gauge blocks for their candidate column widths and keep them
-    # side by side only if they genuinely fit; clipping a temperature bar in
-    # half to save a row is worse than stacking.
+    # Side by side (column 1 = gauges, column 2 = temps) only when both columns
+    # genuinely fit at their minimum widths; below that, stack. Never clip a bar.
     sep_raw = " │ "
     sep = style.paint(sep_raw, COLORS["dim"])
     sep_w = len(sep_raw)          # visible width: never count the ANSI escapes
+    min_col = LABEL_W + VALUE_W + 2 + 6 + 1 + LIMIT_W
     usable = max(40, width - 4)
-    gauge_w = (usable - 2 * sep_w) * 42 // 100
-    temp_w = usable - 2 * sep_w - 2 * gauge_w
-    blocks = [_power_block(gpu, hist, gauge_w, style),
-              _util_block(gpu, hist, gauge_w, style),
-              _temp_block(gpu, temp_w, style, wide=True)]
-    needed = sum(max(len(strip_ansi(x)) for x in b) for b in blocks) + 2 * sep_w
-    side_by_side = layout == "wide" and needed <= width
-    if side_by_side:
-        height = max(len(block) for block in blocks)
-        widths = [max(len(strip_ansi(x)) for x in block) for block in blocks]
-        for row in range(height):
-            parts = [(block[row] if row < len(block) else "").ljust(col_w)
-                     for block, col_w in zip(blocks, widths)]
-            lines.append(" " + sep.join(parts).rstrip())
+    if width >= 120 and usable - sep_w >= 2 * min_col:
+        col_w = (usable - sep_w) // 2
+        left = _left_block(gpu, hist, col_w, style, show_spark=show_spark)
+        right = _temp_block(gpu, col_w, style)
+        h = max(len(left), len(right))
+        for i in range(h):
+            a = left[i] if i < len(left) else ""
+            b = right[i] if i < len(right) else ""
+            cell = a[:col_w].ljust(col_w) if b else a.rstrip()
+            lines.append(" " + (sep.join([cell, b[:col_w]]) if b else cell).rstrip())
     else:
-        lines += (_power_block(gpu, hist, width - 2, style)
-                  + _util_block(gpu, hist, width - 2, style)
-                  + _temp_block(gpu, width - 2, style, wide=False))
+        lines += _left_block(gpu, hist, width - 2, style, show_spark=show_spark)
+        lines += _temp_block(gpu, width - 2, style)
 
-    if any(len(strip_ansi(ln)) > width for ln in lines):   # never clip a gauge
-        lines = ([style.paint(f"{card}  {gpu.name}  {gpu.bdf}   [util: "
-                              f"{'c6-derived' if gpu.util_source == 'c6' else gpu.util_source}]",
-                              COLORS["bold"])]
-                 + _power_block(gpu, hist, width, style)
-                 + _util_block(gpu, hist, width, style)
-                 + _temp_block(gpu, width, style, wide=False))
-    clk = gpu.clocks
-    lines += _wrap(
-        f"clocks act {_fmt(clk.act_mhz, 0, ' MHz', dash=DASH)} / req "
-        f"{_fmt(clk.req_mhz, 0, ' MHz', dash=DASH)} "
-        f"({_fmt(clk.min_mhz, 0, dash=DASH)}-{_fmt(clk.max_mhz, 0, dash=DASH)}, "
-        f"rpn {_fmt(clk.rpn_mhz, 0, dash=DASH)})   fan {_fmt(gpu.fan_rpm, 0, ' RPM')}",
-        width)
-
-    vfrac = None
-    if gpu.vram_used_bytes is not None and gpu.vram_total_bytes:
-        vfrac = gpu.vram_used_bytes / gpu.vram_total_bytes
-    if gpu.vram_source != "fdinfo-visible":
-        suffix = "no DRM client accounting visible"
-    elif gpu.vram_total_bytes is None:
-        suffix = "total unavailable"
-    elif os.geteuid() == 0:
-        suffix = "Σ DRM clients, root sees all"
-    else:
-        suffix = "Σ visible clients, unprivileged — may be low"
-    lines.append(f"vram   {bar(vfrac or 0.0, min(24, max(6, width - 44)), style)} "
-                 f"{_fmt(None if gpu.vram_used_bytes is None else gpu.vram_used_bytes / 2**30, 1)}"
-                 f"/{_fmt(None if gpu.vram_total_bytes is None else gpu.vram_total_bytes / 2**30, 1)}"
-                 f" GiB  ({suffix})"[:max(20, width)])
-
-    reasons = gpu.throttle_reasons or ("none",)
-    lines += _wrap(f"throttle: {','.join(reasons)}", width)
+    # Full-width footnote rows: nothing here duplicates what the columns already show.
+    suffix = ("no DRM client accounting visible"
+               if gpu.vram_source != "fdinfo-visible" else
+               ("total unavailable" if gpu.vram_total_bytes is None else
+                ("Σ DRM clients, root sees all" if os.geteuid() == 0 else
+                 "Σ visible clients, unprivileged — may be low")))
+    reasons = ",".join(gpu.throttle_reasons) or "none"
+    lines += _wrap(f"throttle: {reasons}  ·  {suffix}", width)
     if layout != "narrow":
         chans = [t for t in gpu.temps if t.label.startswith("vram_ch_")]
-        if chans:
-            hottest = max((t for t in chans if t.celsius is not None),
-                          key=lambda t: t.celsius, default=None)
-            cells = " ".join(_fmt(t.celsius, 0, dash="·") for t in chans)
-            for chunk in _wrap(f"VRAM CH {cells} °C (ch0→ch15)", width):
-                lines.append(chunk)
-            if hottest is not None:
-                lines.append(f"  hottest {hottest.label} {_fmt(hottest.celsius, 0, '°C')}")
+        known = [t.celsius for t in chans if t.celsius is not None]
+        hottest = max((t for t in chans if t.celsius is not None),
+                      key=lambda t: t.celsius, default=None)
+        if known:
+            note = f"  hottest {hottest.label} {_fmt(hottest.celsius, 0, '°C')}" if hottest else ""
+            lines += _wrap(f"vram ch {_fmt(min(known), 0)}–{_fmt(max(known), 0)} °C (ch0→ch15){note}", width)
     return [_clip(ln, width) for ln in lines]
 
 
-def process_table(procs, width: int, style: Style) -> list[str]:
+def process_table(procs, width: int, style: Style, max_rows: int = 8) -> list[str]:
     lines = ["PROCESSES  (top by GPU share; Σ visible clients only — run as root to see all)"]
     lines.append(f"{'PID':>7} {'USER':<8} {'GPU':<5} {'VRAM-MiB':>10} "
                  f"{'rcs%':>6} {'ccs%':>6} {'bcs%':>6} {'card%':>6}  COMMAND")
     if not procs:
         lines.append("      no visible GPU clients (as root you would see all of them)")
-    for proc in procs:
+    for proc in procs[:max_rows]:
         eng = proc.engine_pct
         lines.append(f"{proc.pid:>7} {proc.user[:8]:<8} {proc.card:<5} "
                      f"{proc.vram_bytes / 2**20:>10.1f} "
@@ -1258,16 +1244,18 @@ def footer(cost: CostInfo | None, log_path: str | None, width: int, style: Style
 
 
 def render_once(snap: Snapshot, hist: History, cost: CostInfo | None, width: int,
-                style: Style, sticky: Sequence[str] = ()) -> str:
+                style: Style, sticky: Sequence[str] = (), show_spark: bool = True) -> str:
     out: list[str] = []
     for i, gpu in enumerate(snap.gpus):
         if i:
             out.append("")
-        out += gpu_panel(gpu, hist, width, style)
+        out += gpu_panel(gpu, hist, width, style, show_spark=show_spark)
     if sticky:                       # persists until the condition recovers
         out.append(style.paint("⚠ " + " · ".join(sticky), COLORS["red"]))
     out.append("")
-    out += process_table(snap.procs, width, style)
+    # cap process rows to what fits: table grows only up to the terminal height
+    max_rows = max(3, min(12, shutil.get_terminal_size((100, 24)).lines - len(out) - 4))
+    out += process_table(snap.procs, width, style, max_rows=max_rows)
     if snap.degraded:
         out.append(style.paint("degraded: " + ", ".join(snap.degraded), COLORS["yellow"]))
     out.append(footer(cost, None, width, style))
@@ -1337,6 +1325,7 @@ class Sampler:
         self._clients: tuple[ClientState, ...] = ()
         self.ticks = 0
         self.full_refresh = full_refresh
+        self.sparkline = False
 
     def tick(self) -> Snapshot:
         t = time.monotonic()
@@ -1456,7 +1445,8 @@ class WatchRenderer:
             width = shutil.get_terminal_size((100, 24)).columns
             self.out.write("\x1b[2J\x1b[H" if self.out.isatty() else "")
             self.out.write(render_once(snap, self.sampler.history, None, width, self.style,
-                                       sticky=self.sampler.watcher.sticky()))
+                                       sticky=self.sampler.watcher.sticky(),
+                                       show_spark=getattr(self.sampler, 'sparkline', True)))
             self.out.write("\n\n")
             self.out.flush()
             self.blocks += 1
@@ -1481,6 +1471,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--install", action="store_true", help="symlink into ~/.local/bin and exit")
     p.add_argument("--log", default=None, help="event log path")
     p.add_argument("--history", type=int, default=600)
+    p.add_argument("--sparkline", action="store_true", default=False, help="show history sparklines")
+    p.add_argument("--no-sparkline", dest="sparkline", action="store_false")
     p.add_argument("--sort", default="power", choices=("power", "util", "temp", "share"))
     p.add_argument("--sysfs-root", default="/sys/class/drm", help=argparse.SUPPRESS)
     p.add_argument("--proc-root", default="/proc", help=argparse.SUPPRESS)
@@ -1511,6 +1503,7 @@ def build_sampler_from_args(args: argparse.Namespace) -> Sampler:
                       pmu={k: v for k, v in pmu.items() if v is not None},
                       vram_total=totals, interval=args.interval, cards=cards)
     sampler.history = History(args.history)
+    sampler.sparkline = args.sparkline
     sampler.sort_key = args.sort
     return sampler
 
@@ -1560,7 +1553,8 @@ def main(argv=None) -> int:
             print(to_csv(snap))
         else:
             print(render_once(snap, sampler.history, None, 100, Style(False, True),
-                              sticky=sampler.watcher.sticky()))
+                              sticky=sampler.watcher.sticky(),
+                              show_spark=args.sparkline))
         log.write(sampler.last_events if hasattr(sampler, "last_events") else [])
         return exit_code_for(snap, sampler.last_events if hasattr(sampler, "last_events") else [])
 
@@ -1774,7 +1768,8 @@ class TuiRenderer:
             self.style = Style(color=self.style.color, ascii_only=True)
         ordered = replace(snap, gpus=self._sorted_gpus(snap))
         lines = render_once(ordered, self.sampler.history, None, width, self.style,
-                            sticky=self.sampler.watcher.sticky()).splitlines()
+                            sticky=self.sampler.watcher.sticky(),
+                            show_spark=getattr(self.sampler, 'sparkline', True)).splitlines()
         self.out.write(HOME)
         for line in lines:
             self.out.write(_clip(line, width) + CLEAR_LINE + "\n")
