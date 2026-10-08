@@ -68,6 +68,8 @@ its `_crit` · `3` a sensor at or above `_emergency`.
 - the faint `°` marker on the package bar is `temp2_max` — Intel's stated 60 °C
   package maximum. It is an advisory, never an alarm.
 - utilization bars → 100 %
+- fan bar → session peak, labelled `pk N RPM`: the driver exposes no fan
+  maximum, so this is a peak-hold (reset with `r`), never a hardware limit
 
 So 60 °C on a 100 °C limit reads green, which is the point: the question is never
 "what number is it" but "how much of the allowance has the card spent".

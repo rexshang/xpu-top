@@ -1085,6 +1085,8 @@ class History:
                 pw.append(gpu.watts)
             if gpu.util_pct is not None:
                 ut.append(gpu.util_pct)
+            if gpu.fan_rpm is not None:
+                self.peaks[(card, "fan")] = max(self.peaks.get((card, "fan"), -1), gpu.fan_rpm)
             for temp in gpu.temps:
                 if temp.celsius is not None:
                     key = (card, temp.label)
@@ -1147,7 +1149,14 @@ def _left_block(gpu: GpuSample, hist: History, width: int, style: Style,
     rows.append(_gauge_row("clk", _fmt(clk.act_mhz, 0, " MHz"),
                            None if clk.act_mhz is None or not clk.max_mhz else clk.act_mhz / clk.max_mhz,
                            _fmt(clk.max_mhz, 0, " MHz"), width, style))
-    rows.append(_gauge_row("fan", _fmt(gpu.fan_rpm, 0, " RPM"), None, "", width, style, bar_frac=False))
+    peak = hist.peaks.get((f"GPU{gpu.index}", "fan"))
+    if gpu.fan_rpm is not None and peak and peak > 0:
+        # the driver exposes no fan maximum, so the bar scales to the session
+        # peak and says so - it is a peak-hold (reset with 'r'), not a limit
+        rows.append(_gauge_row("fan", _fmt(gpu.fan_rpm, 0, " RPM"),
+                               gpu.fan_rpm / peak, f"pk {_fmt(peak, 0, ' RPM')}", width, style))
+    else:
+        rows.append(_gauge_row("fan", _fmt(gpu.fan_rpm, 0, " RPM"), None, "", width, style, bar_frac=False))
     return rows
 
 

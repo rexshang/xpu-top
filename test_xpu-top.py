@@ -623,7 +623,7 @@ class TestEventLog(unittest.TestCase):
 
 def sample_gpu(index=0, watts=38.4, util=7.0, util_source="pmu", online=True,
                error=None, vram_used=30_000_000_000, vram_total=32_656_000_000,
-               vram_source="fdinfo-visible", temps=None):
+               vram_source="fdinfo-visible", temps=None, fan_rpm=673):
     if temps is None:
         temps = (xpu_top.Temp("pkg", 43.0, 100.0, 125.0, 60.0),
                  xpu_top.Temp("vram", 44.0, 105.0, 120.0, None),
@@ -635,7 +635,7 @@ def sample_gpu(index=0, watts=38.4, util=7.0, util_source="pmu", online=True,
         watts=watts, pl1_watts=230.0, pl2_watts=460.0, util_pct=util,
         util_source=util_source, engine_pct={"rcs": 0.0, "ccs": util or 0.0, "bcs": 0.0},
         temps=temps, clocks=xpu_top.Clocks(2800, 2800, 400, 2800, 400, 2800),
-        throttle_reasons=(), fan_rpm=673, vram_used_bytes=vram_used,
+        throttle_reasons=(), fan_rpm=fan_rpm, vram_used_bytes=vram_used,
         vram_total_bytes=vram_total, vram_source=vram_source, c6_idle_pct=93.0,
         online=online, error=error)
 
@@ -711,6 +711,30 @@ class TestRenderOnce(unittest.TestCase):
         self.assertIn("\u2014", out)
         self.assertNotIn("0.0 W", out)
         self.assertNotIn(" 0.0%", out)
+
+    def test_fan_bar_scales_to_session_peak_and_is_labelled_as_such(self):
+        # the driver exposes no fan maximum, so the bar scales to the session
+        # peak and the limit column says "pk" - never a fake hardware limit
+        hist = xpu_top.History()
+        from dataclasses import replace as _replace
+        hist.push(xpu_top.Snapshot(1.0, "w", (_replace(sample_gpu(), fan_rpm=2000),), (), ()))
+        lo = xpu_top.Snapshot(2.0, "w", (_replace(sample_gpu(), fan_rpm=1000),), (), ())
+        hist.push(lo)
+        style = xpu_top.Style(color=False, ascii_only=True)
+        out = xpu_top.render_once(lo, hist, None, 100, style)
+        self.assertIn("pk 2000 RPM", out)
+
+    def test_fan_peak_resets_with_peak_holds(self):
+        hist = xpu_top.History()
+        from dataclasses import replace as _replace
+        hist.push(xpu_top.Snapshot(1.0, "w", (_replace(sample_gpu(), fan_rpm=2000),), (), ()))
+        hist.reset_peaks()                      # the 'r' key
+        lo = xpu_top.Snapshot(2.0, "w", (_replace(sample_gpu(), fan_rpm=1000),), (), ())
+        hist.push(lo)
+        style = xpu_top.Style(color=False, ascii_only=True)
+        out = xpu_top.render_once(lo, hist, None, 100, style)
+        self.assertIn("pk 1000 RPM", out)
+        self.assertNotIn("pk 2000 RPM", out)
 
     def test_panel_never_emits_a_line_wider_than_the_width(self):
         snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
