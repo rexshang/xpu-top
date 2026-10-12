@@ -669,6 +669,48 @@ class TestBar(unittest.TestCase):
         self.assertEqual(xpu_top.bar(1.9, 8, self.s), xpu_top.bar(1.0, 8, self.s))
         self.assertEqual(xpu_top.bar(-0.5, 8, self.s), xpu_top.bar(0.0, 8, self.s))
 
+    def test_bar_is_exactly_width_columns_wide(self):
+        # contract: a bar never changes shape; colour is the row's job
+        for frac in (0.0, 0.5, 0.84, 0.86, 0.9, 1.0):
+            for width in (6, 10, 38, 40):
+                self.assertEqual(len(xpu_top.bar(frac, width, self.s)), width)
+
+
+class TestGaugeRowRedZone(unittest.TestCase):
+    """Regression: the moment a temp row turned red, bar()'s dormant hot
+    branch fired and dropped the bar's trailing empty cells, so the row
+    shrank and its limit column slid left ("vram bar somehow shorter").
+    _gauge_row paints the whole row when out of band; the bar stays full width."""
+
+    def setUp(self):
+        self.s = xpu_top.Style(color=False, ascii_only=True)
+
+    def test_red_row_keeps_the_plain_row_width(self):
+        for width in (60, 80, 100, 120):
+            plain = xpu_top._gauge_row("vram", "95°C", 95.0 / 105.0, "105°C", width, self.s)
+            red = xpu_top._gauge_row("vram", "95°C", 95.0 / 105.0, "105°C", width, self.s,
+                                      paint_code=xpu_top.COLORS["red"])
+            self.assertEqual(len(xpu_top.strip_ansi(red).rstrip()),
+                             len(xpu_top.strip_ansi(plain).rstrip()),
+                             f"red row shrank at width {width}")
+
+    def test_panel_vram_temp_row_not_shorter_when_red(self):
+        # the user's report, at panel level: side-by-side layout, vram at 95/105 °C
+        width = 140
+        def vram_row_len(gpu):
+            lines = xpu_top.gpu_panel(gpu, xpu_top.History(), width, self.s)
+            rows = [ln for ln in lines
+                    if "│" in ln and ln.split("│")[-1].lstrip().startswith("vram")]
+            self.assertTrue(rows, "expected a side-by-side vram temp row")
+            return len(xpu_top.strip_ansi(rows[0]).rstrip())
+        cool = vram_row_len(sample_gpu())                       # vram 44/105 °C: green
+        hot_temps = (xpu_top.Temp("pkg", 43.0, 100.0, 125.0, 60.0),
+                      xpu_top.Temp("vram", 95.0, 105.0, 120.0, None),
+                      xpu_top.Temp("mctrl", 33.0, 100.0, 125.0, None),
+                      xpu_top.Temp("pcie", 44.0, 100.0, 125.0, None))
+        self.assertEqual(vram_row_len(sample_gpu(temps=hot_temps)), cool,
+                         "red row shrank: limit column no longer aligned")
+
 
 class TestSparkline(unittest.TestCase):
     def test_partial_history_is_right_aligned_not_left_grown(self):

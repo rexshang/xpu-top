@@ -978,19 +978,17 @@ def layout_for(width: int) -> str:
     return "narrow"
 
 
-def bar(fraction: float, width: int, style: Style, hot: bool = False) -> str:
+def bar(fraction: float, width: int, style: Style) -> str:
+    # Always exactly `width` columns. Colour is the row's job: _gauge_row
+    # paints the whole row when a temp goes out of band. An earlier hot-
+    # branch red-painted the bar here and returned body[:danger_from] +
+    # danger, which silently dropped the trailing empty cells and shrank
+    # every red row. Keep it shape-only.
     fraction = min(1.0, max(0.0, fraction))
     filled = int(round(fraction * width))
     glyph = "#" if style.ascii_only else "█"
     empty = "." if style.ascii_only else "░"
-    body = glyph * filled + empty * (width - filled)
-    if hot:
-        # last 15 % of the scale is the danger zone
-        danger_from = int(width * 0.85)
-        if filled > danger_from:
-            danger = glyph * (filled - danger_from)
-            return style.paint(body[:danger_from] + danger, COLORS["red"])
-    return body
+    return glyph * filled + empty * (width - filled)
 
 
 def sparkline(values, width: int, style: Style, vmax: float | None = None) -> str:
@@ -1116,7 +1114,7 @@ def _gauge_row(label: str, value: str, frac, limit: str, width: int, style: Styl
         frac = 0.0
     bar_w = max(6, width - LABEL_W - VALUE_W - 2 - LIMIT_W - len(spark))
     body = (f"{label:<{LABEL_W}}{value:>{VALUE_W}} "
-            + (bar(frac, bar_w, style, hot=paint_code is not None) if bar_frac else " " * bar_w) + " "
+            + (bar(frac, bar_w, style) if bar_frac else " " * bar_w) + " "
             + f"{limit:<{LIMIT_W}}")
     if paint_code:
         body = style.paint(body.rstrip(), paint_code)
