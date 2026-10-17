@@ -1634,6 +1634,7 @@ def handle_key(key: str, state: TuiState) -> str:
 ALT_ON, ALT_OFF = "\x1b[?1049h", "\x1b[?1049l"
 HIDE_CURSOR, SHOW_CURSOR = "\x1b[?25l", "\x1b[?25h"
 HOME, CLEAR_LINE = "\x1b[H", "\x1b[K"
+CURSOR_DOWN = "\x1b[B"
 
 
 class TuiRenderer:
@@ -1649,6 +1650,8 @@ class TuiRenderer:
         self.max_frames = max_frames
         self.frames = 0
         self.last_snapshot: Snapshot | None = None
+        self._last_width: int | None = None
+        self._last_rows = 0
 
     # -- terminal plumbing --------------------------------------------
     def _enter(self) -> None:
@@ -1658,6 +1661,15 @@ class TuiRenderer:
             tty.setcbreak(self.inp.fileno())
         except (OSError, termios.error, ValueError):
             self._saved = None      # not a real tty (tests, cron): render anyway
+        try:
+            # A resize changes what fits: redraw immediately, not on the next
+            # tick (and at all while paused)
+            signal.signal(signal.SIGWINCH, self._on_sigwinch)
+        except (ValueError, OSError):
+            pass                     # not the main thread: redraw on next tick
+
+    def _on_sigwinch(self, signum, frame) -> None:
+        self.state.dirty = True
 
     def _restore(self) -> None:
         if getattr(self, "_saved", None) is not None:
@@ -1665,6 +1677,10 @@ class TuiRenderer:
                 termios.tcsetattr(self.inp.fileno(), termios.TCSADRAIN, self._saved)
             except (OSError, termios.error, ValueError):
                 pass
+        try:
+            signal.signal(signal.SIGWINCH, signal.SIG_DFL)
+        except (ValueError, OSError):
+            pass
         self.out.write(ALT_OFF + SHOW_CURSOR)
         try:
             self.out.flush()
@@ -1726,9 +1742,11 @@ class TuiRenderer:
                     self.last_snapshot = snap
                     self.state.dirty = True
                 if self.state.dirty:
-                    self._draw(snap)
-                    self.state.dirty = False
-                    self.frames += 1
+                    target = snap if not self.state.paused else self.last_snapshot
+                    if target is not None:
+                        self._draw(target)
+                        self.state.dirty = False
+                        self.frames += 1
                 key = self._read_key() if self._key_ready() else ""
                 action = handle_key(key, self.state)
                 if action == "quit":
@@ -1743,7 +1761,8 @@ class TuiRenderer:
                 # sleep in small slices so a keystroke is noticed quickly
                 deadline = time.monotonic() + (0.05 if self.state.paused
                                                 else self.state.interval)
-                while time.monotonic() < deadline and self.state.paused is not True:
+                while time.monotonic() < deadline and self.state.paused is not True \
+                        and self.state.dirty is not True:
                     if self._key_ready():
                         key = self._read_key()
                         action = handle_key(key, self.state)
@@ -1777,10 +1796,21 @@ class TuiRenderer:
         lines = render_once(ordered, self.sampler.history, None, width, self.style,
                             sticky=self.sampler.watcher.sticky(),
                             show_spark=getattr(self.sampler, 'sparkline', True)).splitlines()
+        if self._last_width is not None and width != self._last_width:
+            # The previous frame was laid out for a different width; its rows
+            # now wrap/clip differently and per-row erases cannot undo that,
+            # so wipe the whole screen once on resize
+            self.out.write("\x1b[2J")
         self.out.write(HOME)
         for line in lines:
             self.out.write(_clip(line, width) + CLEAR_LINE + "\n")
+        if self._last_width == width and len(lines) < self._last_rows:
+            # Same width but a shorter frame (a card went offline): erase the
+            # leftover rows so the old, taller panel does not linger
+            for _ in range(self._last_rows - len(lines)):
+                self.out.write(CLEAR_LINE + CURSOR_DOWN)
         self.out.flush()
+        self._last_width, self._last_rows = width, len(lines)
 
 
 # --------------------------------------------------------------- self cost

@@ -1466,6 +1466,65 @@ class TestTuiRenderer(unittest.TestCase):
         r.run()
         self.assertLessEqual(sampler.calls, 3)
 
+    def test_resize_full_clears_screen_to_avoid_wrapped_ghost_rows(self):
+        # regression: on a terminal resize the old frame was laid out for the
+        # old width, so its rows wrap/clip differently and a per-row erase
+        # leaves ghost fragments (e.g. a bar that looks overfull)
+        import shutil
+        import unittest.mock
+        from types import SimpleNamespace
+        out = io.StringIO()
+        sampler = FakeSampler([self._snap()])
+        r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
+                                 inp=FakeStdin([]))
+        size = {"v": (140, 30)}
+        fake = lambda fb: SimpleNamespace(columns=size["v"][0], lines=size["v"][1])
+        with unittest.mock.patch.object(xpu_top.shutil, "get_terminal_size", fake):
+            r._draw(self._snap())
+            out.truncate(0); out.seek(0)
+            self.assertNotIn("\x1b[2J", out.getvalue())
+            size["v"] = (100, 30)                 # terminal shrank
+            r._draw(self._snap())
+            self.assertIn("\x1b[2J", out.getvalue())
+            out.truncate(0); out.seek(0)
+            r._draw(self._snap())
+            self.assertNotIn("\x1b[2J", out.getvalue())
+
+    def test_shorter_frame_erases_stale_rows_left_by_taller_frame(self):
+        import shutil
+        import unittest.mock
+        from types import SimpleNamespace
+        out = io.StringIO()
+        sampler = FakeSampler([self._snap(), self._snap(False, "ENOENT")])
+        r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
+                                 inp=FakeStdin([]))
+        fake = lambda fb: SimpleNamespace(columns=100, lines=30)
+        with unittest.mock.patch.object(xpu_top.shutil, "get_terminal_size", fake):
+            r._draw(self._snap())
+            online_rows = out.getvalue().count("\n")
+            out.truncate(0); out.seek(0)
+            r._draw(self._snap(False, "ENOENT"))
+            text = out.getvalue()
+            offline_rows = text.count("\n")
+            self.assertLess(offline_rows, online_rows)      # precondition
+            # the stale-row eraser (clear + cursor-down per leftover row)
+            self.assertEqual(text.count("\x1b[K\x1b[B"), online_rows - offline_rows)
+
+    def test_sigwinch_marks_frame_dirty_for_immediate_redraw(self):
+        import signal
+        out = io.StringIO()
+        sampler = FakeSampler([self._snap()])
+        r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
+                                 inp=FakeStdin([]))
+        r._enter()
+        try:
+            self.assertIsNotNone(signal.getsignal(signal.SIGWINCH))   # installed
+            r.state.dirty = False
+            r._on_sigwinch(signal.SIGWINCH, None)        # as the kernel would
+            self.assertTrue(r.state.dirty)
+        finally:
+            r._restore()
+
 
 class TestSelfCost(unittest.TestCase):
     def test_sample_reports_positive_tick_cost(self):
