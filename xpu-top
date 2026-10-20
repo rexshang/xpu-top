@@ -1240,18 +1240,21 @@ KEY_HINTS = ("q quit · p pause · s sort · T theme · +/- interval · 1/2 pin 
              "r reset peaks · w watch · j json")
 
 
-def footer(cost: CostInfo | None, log_path: str | None, width: int, style: Style) -> str:
+def footer(cost: CostInfo | None, log_path: str | None, width: int, style: Style,
+           sort_key: str | None = None) -> str:
     if cost is not None:
         perf = (f"mon {cost.tick_ms:.2f} ms/tick · RSS {cost.rss_kib // 1024} MiB · "
                 f"{cost.cpu_pct:.2f} % cpu")
     else:
         perf = "mon —"
     log = f" · log {log_path}" if log_path else ""
-    return style.paint(f"{perf}{log}", COLORS["dim"]) + "\n" + style.paint(KEY_HINTS, COLORS["dim"])
+    hints = KEY_HINTS if sort_key is None else KEY_HINTS.replace("s sort", f"s sort:{sort_key}")
+    return style.paint(f"{perf}{log}", COLORS["dim"]) + "\n" + style.paint(hints, COLORS["dim"])
 
 
 def render_once(snap: Snapshot, hist: History, cost: CostInfo | None, width: int,
-                style: Style, sticky: Sequence[str] = (), show_spark: bool = True) -> str:
+                style: Style, sticky: Sequence[str] = (), show_spark: bool = True,
+                sort_key: str | None = None) -> str:
     out: list[str] = []
     for i, gpu in enumerate(snap.gpus):
         if i:
@@ -1265,7 +1268,7 @@ def render_once(snap: Snapshot, hist: History, cost: CostInfo | None, width: int
     out += process_table(snap.procs, width, style, max_rows=max_rows)
     if snap.degraded:
         out.append(style.paint("degraded: " + ", ".join(snap.degraded), COLORS["yellow"]))
-    out.append(footer(cost, None, width, style))
+    out.append(footer(cost, None, width, style, sort_key=sort_key))
     return "\n".join(out)
 
 
@@ -1463,6 +1466,9 @@ class WatchRenderer:
         return exit_code_for(snap, getattr(self.sampler, "last_events", []))
 
 
+SORT_KEYS = ("index", "power", "util", "temp", "share")
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="xpu-top", description="htop-like live monitor for Intel Arc GPUs")
@@ -1480,7 +1486,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--history", type=int, default=600)
     p.add_argument("--sparkline", action="store_true", default=False, help="show history sparklines")
     p.add_argument("--no-sparkline", dest="sparkline", action="store_false")
-    p.add_argument("--sort", default="power", choices=("power", "util", "temp", "share"))
+    p.add_argument("--sort", default="index", choices=SORT_KEYS,
+                   help="card order in the TUI (default: index, i.e. GPU0 on top)")
     p.add_argument("--sysfs-root", default="/sys/class/drm", help=argparse.SUPPRESS)
     p.add_argument("--proc-root", default="/proc", help=argparse.SUPPRESS)
     p.add_argument("--pmu-root", default="/sys/bus/event_source/devices", help=argparse.SUPPRESS)
@@ -1576,13 +1583,51 @@ class TuiState:
     def __init__(self, interval: float = 1.0) -> None:
         self.paused = False
         self.interval = interval
-        self.sort_key = "power"
+        self.sort_key = "index"
         self.pinned: int | None = None
         self.theme = 0
         self.dirty = True
 
 
-SORT_KEYS = ("power", "util", "temp", "share")
+def rank_value(gpu: GpuSample, key: str, procs: Sequence[ProcSample] = ()) -> float | None:
+    """The number a card is ranked by for `key`; None means 'no reading'.
+
+    None is kept distinct from 0.0 on purpose: a card genuinely drawing 0 W
+    must outrank a card whose sensor is silent, and `gpu.watts or -1.0`-style
+    shortcuts cannot tell those two apart.
+    """
+    if key == "power":
+        return gpu.watts
+    if key == "util":
+        return gpu.util_pct
+    if key == "temp":
+        hot = [t.celsius for t in gpu.temps if t.celsius is not None]
+        return max(hot) if hot else None
+    if key == "share":
+        mine = [p.share_pct for p in procs
+                if p.card == f"GPU{gpu.index}" and p.share_pct is not None]
+        return sum(mine) if mine else None
+    return None
+
+
+def sort_gpus(gpus: Sequence[GpuSample], key: str = "index",
+              procs: Sequence[ProcSample] = (), pinned: int | None = None) -> tuple:
+    """Display order for the cards — deterministic by construction.
+
+    Every comparison falls back to the card index, so GPU0 and GPU1 never
+    trade rows unless the ranked value really differs, and cards with no
+    reading sink below cards that have one. `index` (the default) is plain
+    GPU0-on-top order, which is what --watch and --once always print.
+    """
+    if pinned is not None:
+        only = [g for g in gpus if g.index == pinned]
+        if only:
+            gpus = only
+    if key not in SORT_KEYS or key == "index":
+        return tuple(sorted(gpus, key=lambda g: g.index))
+    return tuple(sorted(gpus, key=lambda g: (
+        (0, -v, g.index) if (v := rank_value(g, key, procs)) is not None
+        else (1, 0.0, g.index))))
 
 
 def handle_key(key: str, state: TuiState) -> str:
@@ -1639,12 +1684,12 @@ CURSOR_DOWN = "\x1b[B"
 
 class TuiRenderer:
     def __init__(self, sampler: Sampler, style: Style, interval: float = 1.0,
-                 sort_key: str = "power", out=None, inp=None,
+                 sort_key: str = "index", out=None, inp=None,
                  max_frames: int | None = None) -> None:
         self.sampler = sampler
         self.style = style
         self.state = TuiState(interval)
-        self.state.sort_key = sort_key
+        self.state.sort_key = sort_key if sort_key in SORT_KEYS else "index"
         self.out = out or sys.stdout
         self.inp = inp or sys.stdin
         self.max_frames = max_frames
@@ -1717,20 +1762,7 @@ class TuiRenderer:
 
     # -- frame loop ----------------------------------------------------
     def _sorted_gpus(self, snap: Snapshot) -> tuple:
-        gpus = list(snap.gpus)
-        if self.state.pinned is not None:
-            gpus = [g for g in gpus if g.index == self.state.pinned] or gpus
-        key = self.state.sort_key
-        if key == "power":
-            gpus.sort(key=lambda g: -(g.watts or -1.0))
-        elif key == "util":
-            gpus.sort(key=lambda g: -(g.util_pct or -1.0))
-        elif key == "temp":
-            gpus.sort(key=lambda g: -max(
-                (t.celsius or -273.0) for t in g.temps) if g.temps else 0.0)
-        elif key == "share":
-            gpus.sort(key=lambda g: g.index)
-        return tuple(gpus)
+        return sort_gpus(snap.gpus, self.state.sort_key, snap.procs, self.state.pinned)
 
     def run(self) -> int:
         self._enter()
@@ -1795,7 +1827,8 @@ class TuiRenderer:
         ordered = replace(snap, gpus=self._sorted_gpus(snap))
         lines = render_once(ordered, self.sampler.history, None, width, self.style,
                             sticky=self.sampler.watcher.sticky(),
-                            show_spark=getattr(self.sampler, 'sparkline', True)).splitlines()
+                            show_spark=getattr(self.sampler, 'sparkline', True),
+                            sort_key=self.state.sort_key).splitlines()
         if self._last_width is not None and width != self._last_width:
             # The previous frame was laid out for a different width; its rows
             # now wrap/clip differently and per-row erases cannot undo that,

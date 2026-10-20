@@ -1170,6 +1170,7 @@ class TestFlagWiring(unittest.TestCase):
 
     def test_sort_flag_reaches_tui_state(self):
         self.assertEqual(xpu_top.parse_args(["--sort", "temp"]).sort, "temp")
+        self.assertEqual(xpu_top.parse_args(["--sort", "index"]).sort, "index")
 
     def test_watch_mode_exit_code_follows_thresholds(self):
         import io, tempfile, pathlib as _p
@@ -1341,6 +1342,73 @@ class FakeStdin:
         return key.encode() if self.binary else key
 
 
+def proc(pid, card, share):
+    return xpu_top.ProcSample(pid, "rshang", "vllm", card, 1000, {"rcs": share or 0.0}, share)
+
+
+class TestSortGpus(unittest.TestCase):
+    """Card order is deterministic: GPU0 on top by default, and never a coin flip.
+
+    Regression: the TUI's default sort was power-descending, so the quieter of
+    two B70s (GPU0) landed at the bottom, and `g.watts or -1.0` conflated a
+    genuine 0 W reading with a silent sensor, so rows also swapped on ties.
+    """
+
+    def test_default_keeps_gpu0_on_top_even_when_gpu1_draws_more(self):
+        g0 = sample_gpu(index=0, watts=127.1)
+        g1 = sample_gpu(index=1, watts=168.5)
+        self.assertEqual([g.index for g in xpu_top.sort_gpus((g1, g0))], [0, 1])
+        self.assertEqual(xpu_top.TuiState().sort_key, "index")
+        self.assertEqual(xpu_top.parse_args([]).sort, "index")
+
+    def test_power_sort_puts_the_busier_card_first(self):
+        g0 = sample_gpu(index=0, watts=127.1)
+        g1 = sample_gpu(index=1, watts=168.5)
+        self.assertEqual([g.index for g in xpu_top.sort_gpus((g0, g1), "power")], [1, 0])
+
+    def test_ties_break_by_index_so_rows_never_swap(self):
+        g0 = sample_gpu(index=0, watts=100.0)
+        g1 = sample_gpu(index=1, watts=100.0)
+        for order in ((g0, g1), (g1, g0)):
+            self.assertEqual([g.index for g in xpu_top.sort_gpus(order, "power")], [0, 1])
+
+    def test_zero_watts_outranks_a_silent_sensor(self):
+        g0 = sample_gpu(index=0, watts=0.0)
+        g1 = sample_gpu(index=1, watts=None)
+        self.assertEqual([g.index for g in xpu_top.sort_gpus((g1, g0), "power")], [0, 1])
+        self.assertIsNone(xpu_top.rank_value(g1, "power"))
+        self.assertEqual(xpu_top.rank_value(g0, "power"), 0.0)
+
+    def test_temp_sort_uses_the_hottest_sensor(self):
+        hot = (xpu_top.Temp("vram", 99.0, 105.0, 120.0, None),)
+        cool = (xpu_top.Temp("pkg", 60.0, 100.0, 125.0, None),)
+        g0 = sample_gpu(index=0, temps=cool)
+        g1 = sample_gpu(index=1, temps=hot)
+        self.assertEqual([g.index for g in xpu_top.sort_gpus((g0, g1), "temp")], [1, 0])
+        self.assertEqual([g.index for g in xpu_top.sort_gpus((g0, g1), "temp", ())], [1, 0])
+        self.assertEqual([g.index for g in xpu_top.sort_gpus(
+            (sample_gpu(index=0, temps=()), sample_gpu(index=1, temps=())), "temp")], [0, 1])
+
+    def test_share_sort_sums_the_visible_clients_on_each_card(self):
+        g0 = sample_gpu(index=0)
+        g1 = sample_gpu(index=1)
+        procs = (proc(1, "GPU0", 4.0), proc(2, "GPU0", 3.0), proc(3, "GPU1", 40.0))
+        self.assertEqual([g.index for g in xpu_top.sort_gpus((g0, g1), "share", procs)], [1, 0])
+        # no visible clients (unprivileged): everything is unranked -> index order
+        self.assertEqual([g.index for g in xpu_top.sort_gpus((g0, g1), "share", ())], [0, 1])
+
+    def test_pin_narrows_to_the_pinned_card(self):
+        g0 = sample_gpu(index=0)
+        g1 = sample_gpu(index=1)
+        self.assertEqual([g.index for g in xpu_top.sort_gpus((g0, g1), "power", (), 1)], [1])
+        # a pin for a card that is gone must not blank the screen
+        self.assertEqual([g.index for g in xpu_top.sort_gpus((g0,), "power", (), 1)], [0])
+
+    def test_unknown_key_falls_back_to_index_order(self):
+        g0, g1 = sample_gpu(index=0, watts=1.0), sample_gpu(index=1, watts=99.0)
+        self.assertEqual([g.index for g in xpu_top.sort_gpus((g0, g1), "nope")], [0, 1])
+
+
 class TestHandleKey(unittest.TestCase):
     def test_q_quits(self):
         self.assertEqual(xpu_top.handle_key("q", xpu_top.TuiState()), "quit")
@@ -1381,6 +1449,14 @@ class TestHandleKey(unittest.TestCase):
         xpu_top.handle_key("s", st)
         self.assertEqual(st.sort_key, "temp")
 
+    def test_sort_cycle_covers_every_key_and_wraps_to_index(self):
+        st = xpu_top.TuiState()
+        seen = [st.sort_key]
+        for _ in range(len(xpu_top.SORT_KEYS)):
+            xpu_top.handle_key("s", st)
+            seen.append(st.sort_key)
+        self.assertEqual(seen, list(xpu_top.SORT_KEYS) + [xpu_top.SORT_KEYS[0]])
+
     def test_r_resets_peaks_and_marks_dirty(self):
         st = xpu_top.TuiState()
         st.dirty = False
@@ -1397,6 +1473,32 @@ class TestTuiRenderer(unittest.TestCase):
     def _snap(self, online=True, error=None):
         gpu = sample_gpu(online=online, error=error)
         return xpu_top.Snapshot(1.0, "w", (gpu,), (), ())
+
+    def _pair_snap(self):
+        g0 = sample_gpu(index=0, watts=127.1, util=56.0)
+        g1 = sample_gpu(index=1, watts=168.5, util=93.0)
+        return xpu_top.Snapshot(1.0, "w", (g0, g1), (), ())
+
+    def test_default_frame_draws_gpu0_above_gpu1(self):
+        # regression: the default power sort put the quieter card at the bottom
+        out = io.StringIO()
+        r = xpu_top.TuiRenderer(FakeSampler([self._pair_snap()]),
+                                xpu_top.Style(False, True), 0.01, out=out,
+                                inp=FakeStdin(["q"]), max_frames=1)
+        r.run()
+        text = out.getvalue()
+        self.assertLess(text.index("GPU0"), text.index("GPU1"))
+        self.assertIn("s sort:index", text)          # the active sort is visible
+
+    def test_power_sort_key_moves_the_busier_card_to_the_top(self):
+        out = io.StringIO()
+        r = xpu_top.TuiRenderer(FakeSampler([self._pair_snap()]),
+                                xpu_top.Style(False, True), 0.01, out=out,
+                                inp=FakeStdin(["s", "q"]), max_frames=3)
+        r.run()
+        self.assertEqual(r.state.sort_key, "power")
+        text = out.getvalue().rsplit("GPU0", 1)[-1]
+        self.assertNotIn("GPU1", text)               # last GPU0 block has no GPU1 after it
 
     def test_card_vanishing_marks_panel_offline(self):
         out = io.StringIO()

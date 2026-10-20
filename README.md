@@ -41,7 +41,7 @@ sudo -n python3 ./xpu-top --all-procs
 |---|---|
 | `q` | quit |
 | `p` | pause sampling |
-| `s` | cycle sort (power → util → temp → share) |
+| `s` | cycle card order (index → power → util → temp → share) |
 | `T` | theme |
 | `+` / `-` | interval (0.2 s … 10 s) |
 | `1` / `2` / `0` | pin a card / unpin |
@@ -49,10 +49,24 @@ sudo -n python3 ./xpu-top --all-procs
 | `w` | drop to watch mode |
 | `j` | dump the last snapshot as JSON |
 
+### Card order
+
+By default the panels are sorted by card index — GPU0 above GPU1 — which is the
+same order `--watch`, `--once`, `--json` and `--csv` print, so a card never
+moves between rows and the two modes agree.
+
+`s` re-ranks the panels by power, util, temp or the visible clients' share, and
+the footer shows which one is live (`s sort:power`). Every ranking falls back to
+card index, and a card whose sensor has no reading sorts below one that does —
+so equal wattages never flip the layout between frames, and a genuine `0.0 W`
+idle card still outranks a silent sensor. `--sort KEY` sets it at startup
+(`index|power|util|temp|share`).
+
 ## Flags
 
 `--watch` `--once` `--json` `--csv` `--interval SEC` `--no-color` `--ascii`
-`--all-procs` `--selftest` `--install` `--log PATH` `--history N` `--sort KEY`
+`--all-procs` `--selftest` `--install` `--log PATH` `--history N`
+`--sort KEY` (`index|power|util|temp|share`, default `index`)
 `--version` `--help`
 
 Exit codes: `0` ok · `1` no Intel GPU / bad invocation · `2` a sensor at or above
