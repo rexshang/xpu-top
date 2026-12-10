@@ -145,6 +145,10 @@ class RatioMeter:
         dden = float(den) - prev_den
         if dden <= 0:
             return 0.0 if self._zero_den_is_zero else None
+        if dnum < 0:
+            # counter moved backwards (driver/client reset): the rate for this
+            # interval is unknowable - print no reading, never a negative one
+            return None
         return 100.0 * dnum / dden
 
 
@@ -281,7 +285,11 @@ class SysfsSource:
             if cached is not _MISSING:
                 return cached
             value = self._read_uncached(card, key, str(path))
-            self._static[(card, key)] = value
+            if value is not None:
+                # cache successes only: a failed first read (driver still
+                # loading) cached as None would silence this threshold for the
+                # life of the process
+                self._static[(card, key)] = value
             return value
         return self._read_uncached(card, key, str(path))
 
@@ -426,7 +434,8 @@ class SysfsSource:
             return cached
         name = "Intel GPU"
         uevent = self.root / f"card{card}" / "device" / "uevent"
-        if read_text(uevent) and "DRIVER=xe" in read_text(uevent):
+        text = read_text(uevent)
+        if text and "DRIVER=xe" in text:
             name = "Intel Arc GPU (xe)"
         self._names[card] = name
         return name
@@ -554,12 +563,23 @@ class PmuSource:
         if pmu_type is None:
             return
         mask = (read_text(d / "cpumask") or "0").split(",")[0] or "0"
-        cpu = int(mask)
+        try:
+            cpu = int(mask)
+        except ValueError:      # a cpumask range ("0-3") is not one cpu id
+            self.reason = "pmu(cpumask)"
+            return
         for name, eclass in ENGINE_CLASS.items():
+            active = total = None
             try:
                 active = opener(pmu_config(0x02, eclass), pmu_type, cpu)
                 total = opener(pmu_config(0x03, eclass), pmu_type, cpu)
             except OSError as exc:
+                for fd in (active, total):     # never leak a half-opened pair
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
                 if exc.errno == errno.ENOENT:  # engine class not present on this device
                     continue
                 self.reason = f"pmu({errno.errorcode.get(exc.errno or 0, exc.errno)})"
@@ -907,6 +927,19 @@ class ThresholdWatcher:
                 out.append(f"{card} {sensor} {level}")
         return tuple(out)
 
+    def current_level(self) -> str | None:
+        """The worst *currently active* level, for exit codes.
+
+        The verdict must follow the sensors, not the event history: a crit
+        that has recovered cannot keep the exit code at 2.
+        """
+        levels = set(self._state.values())
+        if "emergency" in levels:
+            return "emergency"
+        if "crit" in levels:
+            return "crit"
+        return None
+
 
 class EventLog:
     def __init__(self, path: Path) -> None:
@@ -931,11 +964,13 @@ class EventLog:
             self.writable = False
 
 
-def exit_code_for(snap: Snapshot, events) -> int:
-    levels = {e.level for e in events}
-    if "emergency" in levels:
+def exit_code_for(watcher: ThresholdWatcher) -> int:
+    """Verdict from the *current* threshold state, never from event history:
+    a transient crit must not pin a long-running session's exit code at 2."""
+    level = watcher.current_level()
+    if level == "emergency":
         return 3
-    if "crit" in levels:
+    if level == "crit":
         return 2
     return 0
 
@@ -1331,6 +1366,8 @@ class Sampler:
         self.cards = cards or {i: f"0000:{i:02d}:00.0" for i in self.sysfs.indices()}
         self.watcher = ThresholdWatcher()
         self.history = History()
+        self.event_log: EventLog | None = None   # set by main; tick writes crossings
+        self.last_events: list[Event] = []
         self._meters: dict[int, CardMeters] = {}
         self._clients: tuple[ClientState, ...] = ()
         self.ticks = 0
@@ -1384,15 +1421,32 @@ class Sampler:
                         wall=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                         gpus=tuple(gpus), procs=scan.procs, degraded=tuple(dict.fromkeys(degraded)))
         self.history.push(snap)
-        for event in self.watcher.evaluate(snap):
+        crossed = self.watcher.evaluate(snap)
+        for event in crossed:
             logger.info("threshold %s %s %s=%.1f limit=%.1f", event.card, event.sensor,
                         event.level, event.value, event.limit)
-            self.last_events = getattr(self, "last_events", []) + [event]
+        if crossed:
+            self.last_events.extend(crossed)
+            if self.event_log is not None:
+                # crossings reach the JSONL log in every mode (watch, TUI,
+                # --once), not only the one that used to flush last_events
+                self.event_log.write(crossed)
         return snap
 
 
+def shared_smi_runner(runner=subprocess.run):
+    """Wrap a runner so name+total resolution spawns xpu-smi only once."""
+    first: list = []
+
+    def wrapped(cmd, **kw):
+        if not first:
+            first.append(runner(cmd, **kw))
+        return first[0]
+    return wrapped
+
+
 def resolve_vram_totals(indices, runner=subprocess.run) -> dict:
-    """One xpu-smi call at startup for VRAM totals; {} when unavailable."""
+    """VRAM totals from one xpu-smi call at startup; {} when unavailable."""
     try:
         proc = runner(["xpu-smi"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
@@ -1406,10 +1460,10 @@ def resolve_vram_totals(indices, runner=subprocess.run) -> dict:
 
 
 def resolve_gpu_names(indices, runner=subprocess.run) -> dict:
-    """Card index -> marketing name from one xpu-smi call; {} when unavailable.
+    """Card index -> marketing name; {} when unavailable.
 
-    Shares the call with the VRAM totals, so xpu-smi runs once, at startup —
-    never inside the sampling loop.
+    Shares one xpu-smi spawn with the VRAM totals (see shared_smi_runner),
+    so xpu-smi runs once, at startup - never inside the sampling loop.
     """
     try:
         proc = runner(["xpu-smi"], capture_output=True, text=True, timeout=10)
@@ -1443,6 +1497,10 @@ class WatchRenderer:
         self.sampler = sampler
         self.style = style
         self.log = log
+        # the event log belongs to the sampling pipeline: adopt it if the
+        # caller handed us one and the sampler has none wired yet
+        if getattr(sampler, "event_log", None) is None:
+            sampler.event_log = log
         self.out = out or sys.stdout
         self.interval = interval or sampler.interval
         self.max_blocks = max_blocks
@@ -1462,8 +1520,8 @@ class WatchRenderer:
             self.blocks += 1
             if self.max_blocks is None:
                 time.sleep(self.interval)
-        snap = self.sampler.tick()
-        return exit_code_for(snap, getattr(self.sampler, "last_events", []))
+        self.sampler.tick()
+        return exit_code_for(self.sampler.watcher)
 
 
 SORT_KEYS = ("index", "power", "util", "temp", "share")
@@ -1498,7 +1556,8 @@ def parse_args(argv=None) -> argparse.Namespace:
 def build_sampler_from_args(args: argparse.Namespace) -> Sampler:
     sysfs = SysfsSource(root=Path(args.sysfs_root))
     indices = sysfs.indices()
-    names = resolve_gpu_names(indices)
+    smi = shared_smi_runner()      # one xpu-smi spawn, shared by both parsers
+    names = resolve_gpu_names(indices, runner=smi)
     sysfs.names = names
     # stable numbering by PCI order, like xpu-smi; cardN order may differ
     pairs = sorted((sysfs._bdf(i) or "", i) for i in indices)
@@ -1512,7 +1571,7 @@ def build_sampler_from_args(args: argparse.Namespace) -> Sampler:
                 pmu[index] = PmuSource(bdf, root=Path(args.pmu_root))
             except Exception:      # never let the PMU break the sampler
                 pmu[index] = None
-    totals = resolve_vram_totals(indices)
+    totals = resolve_vram_totals(indices, runner=smi)
     sampler = Sampler(sysfs=sysfs, fdinfo=FdinfoSource(proc_root=Path(args.proc_root)),
                       pmu={k: v for k, v in pmu.items() if v is not None},
                       vram_total=totals, interval=args.interval, cards=cards)
@@ -1532,16 +1591,21 @@ def main(argv=None) -> int:
             and hasattr(os, "geteuid") and os.geteuid() != 0):
         forwarded = [a for a in (argv if argv is not None else sys.argv[1:])
                      if a != "--all-procs"]
-        if _reexec_as_root(forwarded):
-            return 0                      # the root child produced the output
+        code = _reexec_as_root(forwarded)
+        if code is not None:
+            return code                   # the root child produced the output;
+                                          # 2/3 are its threshold verdict, not failure
         print("--all-procs: could not re-exec via sudo -n; showing only your own "
               "processes (degraded)", file=sys.stderr)
-    if args.selftest:
-        return run_selftest(build_sampler_from_args(args), ticks=60,
-                            interval=max(0.2, args.interval))
     if not 0.2 <= args.interval <= 10.0:
         print("--interval must be between 0.2 and 10 seconds", file=sys.stderr)
         return 1
+    if args.history < 1:
+        print("--history must be at least 1", file=sys.stderr)
+        return 1
+    if args.selftest:
+        return run_selftest(build_sampler_from_args(args), ticks=60,
+                            interval=args.interval)
 
     sampler = build_sampler_from_args(args)
     if not sampler.cards:
@@ -1554,6 +1618,7 @@ def main(argv=None) -> int:
     log_path = Path(args.log) if args.log else \
         Path.home() / ".local/state/xpu-top/events.log"
     log = EventLog(log_path)
+    sampler.event_log = log            # crossings reach the JSONL in every mode
 
     if args.json or args.csv or args.once:
         # two samples: every rate is a delta, and a single tick has no baseline
@@ -1569,8 +1634,7 @@ def main(argv=None) -> int:
             print(render_once(snap, sampler.history, None, 100, Style(False, True),
                               sticky=sampler.watcher.sticky(),
                               show_spark=args.sparkline))
-        log.write(sampler.last_events if hasattr(sampler, "last_events") else [])
-        return exit_code_for(snap, sampler.last_events if hasattr(sampler, "last_events") else [])
+        return exit_code_for(sampler.watcher)
 
     tty_ok = sys.stdout.isatty() and os.environ.get("TERM", "") not in ("", "dumb")
     want_tui = not args.watch and tty_ok and not args.ascii
@@ -1688,6 +1752,7 @@ class TuiRenderer:
                  max_frames: int | None = None) -> None:
         self.sampler = sampler
         self.style = style
+        self._base_style = style    # theme 0 renders with this; T toggles away from it
         self.state = TuiState(interval)
         self.state.sort_key = sort_key if sort_key in SORT_KEYS else "index"
         self.out = out or sys.stdout
@@ -1760,6 +1825,22 @@ class TuiRenderer:
             return key.decode(errors="replace")
         return key
 
+    def _pump_key(self) -> str | None:
+        """Handle at most one pending keystroke; None if none is waiting.
+
+        Side-effecting actions ("reset", "json") are dispatched here, so the
+        sleep loop cannot swallow them the way the old duplicated handler did.
+        """
+        if not self._key_ready():
+            return None
+        action = handle_key(self._read_key(), self.state)
+        if action == "reset":
+            self.sampler.history.reset_peaks()
+        elif action == "json" and self.last_snapshot is not None:
+            print(to_json(self.last_snapshot,
+                          sticky=self.sampler.watcher.sticky()), file=sys.stderr)
+        return action or None
+
     # -- frame loop ----------------------------------------------------
     def _sorted_gpus(self, snap: Snapshot) -> tuple:
         return sort_gpus(snap.gpus, self.state.sort_key, snap.procs, self.state.pinned)
@@ -1767,7 +1848,8 @@ class TuiRenderer:
     def run(self) -> int:
         self._enter()
         try:
-            self.sampler.tick()      # baseline before the first frame
+            self.last_snapshot = self.sampler.tick()  # baseline; a frame must
+                                                      # exist even if 'p' lands first
             while self.max_frames is None or self.frames < self.max_frames:
                 if not self.state.paused:
                     snap = self.sampler.tick()
@@ -1779,35 +1861,21 @@ class TuiRenderer:
                         self._draw(target)
                         self.state.dirty = False
                         self.frames += 1
-                key = self._read_key() if self._key_ready() else ""
-                action = handle_key(key, self.state)
-                if action == "quit":
+                if self._pump_key() in ("quit", "watch"):
                     break
-                if action == "reset":
-                    self.sampler.history.reset_peaks()
-                elif action == "watch":
-                    break
-                elif action == "json" and self.last_snapshot is not None:
-                    print(to_json(self.last_snapshot,
-                                  sticky=self.sampler.watcher.sticky()), file=sys.stderr)
-                # sleep in small slices so a keystroke is noticed quickly
+                # Sleep in small slices so a keystroke is noticed quickly.
+                # The sleep is unconditional: a paused dashboard that spins
+                # burns a core, which is the one thing this monitor may not do.
                 deadline = time.monotonic() + (0.05 if self.state.paused
                                                 else self.state.interval)
-                while time.monotonic() < deadline and self.state.paused is not True \
-                        and self.state.dirty is not True:
-                    if self._key_ready():
-                        key = self._read_key()
-                        action = handle_key(key, self.state)
-                        if action == "quit":
-                            return self._finish()
-                        if action == "watch":
-                            return self._finish()
-                        if action == "json" and self.last_snapshot is not None:
-                            print(to_json(self.last_snapshot,
-                                          sticky=self.sampler.watcher.sticky()),
-                                  file=sys.stderr)
-                        if not self.state.paused:
-                            break
+                while time.monotonic() < deadline:
+                    if self.state.dirty:
+                        break          # a redraw is due: let the outer loop draw
+                    action = self._pump_key()
+                    if action in ("quit", "watch"):
+                        return self._finish()
+                    if action is not None and not self.state.paused:
+                        break          # react to the key now; redraw next tick
                     time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         except BaseException:
             self._restore()
@@ -1816,14 +1884,16 @@ class TuiRenderer:
 
     def _finish(self) -> int:
         self._restore()
-        snap = self.last_snapshot
-        return exit_code_for(snap, getattr(self.sampler, "last_events", [])) \
-            if snap is not None else 0
+        if self.last_snapshot is None:
+            return 0
+        return exit_code_for(self.sampler.watcher)
 
     def _draw(self, snap: Snapshot) -> None:
         width = shutil.get_terminal_size((100, 24)).columns
-        if self.state.theme:
-            self.style = Style(color=self.style.color, ascii_only=True)
+        # T toggles both ways: rebuild from the caller's style, so a second
+        # press returns to the original glyphs instead of sticking in ASCII
+        self.style = self._base_style if not self.state.theme else \
+            Style(color=self._base_style.color, ascii_only=True)
         ordered = replace(snap, gpus=self._sorted_gpus(snap))
         lines = render_once(ordered, self.sampler.history, None, width, self.style,
                             sticky=self.sampler.watcher.sticky(),
@@ -1919,17 +1989,24 @@ def run_selftest(sampler: Sampler, ticks: int = 60, interval: float = 0.2) -> in
     return 1 if over else 0
 
 
-def _reexec_as_root(argv) -> bool:
-    """Re-run this program as root so every process is visible. False if not possible."""
+def _reexec_as_root(argv) -> int | None:
+    """Re-run this program as root so every process is visible.
+
+    Returns the child's exit code when it ran - 0, 2 and 3 all mean the child
+    produced the output, and 2/3 are threshold verdicts, not failures - or
+    None when the re-exec could not happen (no sudo, sudo -n refused).
+    """
     if shutil.which("sudo") is None:
-        return False
+        return None
     try:
         proc = subprocess.run(
             ["sudo", "-n", sys.executable, str(Path(__file__).resolve()), *argv],
             env={**os.environ, "XPU_TOP_REEXEC": "1"})
     except OSError:
-        return False
-    return proc.returncode == 0
+        return None
+    if proc.returncode in (0, 2, 3):
+        return proc.returncode
+    return None                    # sudo -n refused (1), or the child died oddly
 
 
 def install_symlink(link: Path = Path.home() / ".local/bin/xpu-top",

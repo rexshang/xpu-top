@@ -51,6 +51,15 @@ class TestRatioMeter(unittest.TestCase):
         r.update(0, 0, 10.0)
         self.assertIsNone(r.update(0, 0, 11.0))
 
+    def test_negative_delta_is_none_not_a_negative_percent(self):
+        # regression: a counter that moved backwards (driver/client reset)
+        # printed nonsense like -372169.4 %; the rate for that interval is
+        # unknowable, so the reading is suppressed instead
+        r = xpu_top.RatioMeter()
+        r.update(100, 1000, 0.0)
+        self.assertAlmostEqual(r.update(200, 2000, 1.0), 10.0)
+        self.assertIsNone(r.update(50, 3000, 2.0))
+
 
 def build_fake_sysfs(root: pathlib.Path, cards=(0, 1)):
     """Mirror the real /sys/class/drm layout for the B70 cards."""
@@ -173,6 +182,21 @@ class TestSysfsSource(FakeSysfsTestCase):
         self.assertLess(len(reads) - first, first)
         self.assertNotIn("temp2_crit", reads[first:])
         self.assertNotIn("temp6_label", reads[first:])
+
+    def test_failed_static_read_is_retried_not_cached_forever(self):
+        # regression: a first-tick read failure (driver still loading) cached
+        # None for a firmware constant, silencing that threshold for the life
+        # of the process
+        hw = self.root / "card0" / "device" / "hwmon" / "hwmon0"
+        crit = hw / "temp2_crit"
+        crit.unlink()
+        src = xpu_top.SysfsSource(root=self.root)
+        meters = xpu_top.CardMeters()
+        gpu = src.sample(0, meters, 10.0)
+        self.assertIsNone({t.label: t for t in gpu.temps}["pkg"].crit)
+        crit.write_text("100000\n")
+        gpu = src.sample(0, meters, 11.0)
+        self.assertAlmostEqual({t.label: t for t in gpu.temps}["pkg"].crit, 100.0)
 
     def test_vram_channels_are_sampled_at_a_lower_rate(self):
         reads = []
@@ -585,12 +609,25 @@ class TestThresholdWatcher(unittest.TestCase):
 
 
 class TestExitCode(unittest.TestCase):
+    def _watcher_at(self, celsius):
+        w = xpu_top.ThresholdWatcher()
+        w.evaluate(make_snapshot(celsius))
+        return w
+
     def test_crit_maps_to_two_and_emergency_to_three(self):
-        crit = xpu_top.Event("t", "GPU0", "pkg", "crit", 101.0, 100.0)
-        emerg = xpu_top.Event("t", "GPU0", "pkg", "emergency", 126.0, 125.0)
-        self.assertEqual(xpu_top.exit_code_for(make_snapshot(101.0), [crit]), 2)
-        self.assertEqual(xpu_top.exit_code_for(make_snapshot(126.0), [emerg]), 3)
-        self.assertEqual(xpu_top.exit_code_for(make_snapshot(80.0), []), 0)
+        self.assertEqual(xpu_top.exit_code_for(self._watcher_at(101.0)), 2)
+        self.assertEqual(xpu_top.exit_code_for(self._watcher_at(126.0)), 3)
+        self.assertEqual(xpu_top.exit_code_for(self._watcher_at(80.0)), 0)
+
+    def test_recovered_crit_does_not_keep_the_exit_code_at_two(self):
+        # regression: the verdict followed the cumulative event list, so a
+        # transient crit pinned a long-running session's exit code at 2 long
+        # after the card recovered
+        w = xpu_top.ThresholdWatcher()
+        w.evaluate(make_snapshot(101.0))
+        w.evaluate(make_snapshot(80.0))       # below the hysteresis band
+        self.assertEqual(w.sticky(), ())
+        self.assertEqual(xpu_top.exit_code_for(w), 0)
 
 
 class TestEventLog(unittest.TestCase):
@@ -1142,6 +1179,26 @@ class TestWatchRenderer(unittest.TestCase):
         renderer.run()
         self.assertGreaterEqual(out.getvalue().count("GPU0"), 2)
 
+    def test_watch_mode_appends_crossings_to_the_event_log(self):
+        # regression: the EventLog was accepted but never written outside
+        # --once, so the documented JSONL crossing log stayed empty in watch
+        # and TUI modes
+        import io, tempfile, pathlib as _p
+        root = _p.Path(tempfile.mkdtemp())
+        build_fake_sysfs(root)
+        (root / "proc").mkdir()
+        hw = root / "card0" / "device" / "hwmon" / "hwmon0"
+        (hw / "temp2_input").write_text("101000\n")     # 101 C, over crit
+        sampler = build_sampler(root)
+        log_path = root / "events.log"
+        renderer = xpu_top.WatchRenderer(sampler, xpu_top.Style(False, True),
+                                         xpu_top.EventLog(log_path),
+                                         out=io.StringIO(), max_blocks=1, interval=0.01)
+        code = renderer.run()
+        rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+        self.assertEqual(code, 2)
+        self.assertTrue(any(r["level"] == "crit" and r["sensor"] == "pkg" for r in rows))
+
 
 class TestFlagWiring(unittest.TestCase):
     def test_history_flag_reaches_the_history_ring(self):
@@ -1245,6 +1302,56 @@ class TestMain(unittest.TestCase):
                 xpu_top.main(["--help"])
         for flag in ("--watch", "--once", "--json", "--selftest", "--install", "--all-procs"):
             self.assertIn(flag, buf.getvalue())
+
+    def test_bad_interval_and_history_are_rejected_before_sampling(self):
+        import io, contextlib, tempfile
+        root = pathlib.Path(tempfile.mkdtemp())
+        self._patch(root)
+        for argv, frag in ((["--once", "--interval", "99"], "--interval"),
+                           (["--once", "--history", "0"], "--history")):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                code = xpu_top.main(argv)
+            self.assertEqual(code, 1)
+            self.assertIn(frag, buf.getvalue())
+
+
+class TestReexecRoot(unittest.TestCase):
+    def test_child_threshold_verdict_propagates_instead_of_looking_like_failure(self):
+        # regression: returncode==0 was the only success, so a root child
+        # that correctly exited 2 (sensor over crit) triggered the
+        # "could not re-exec" fallback and a second, unprivileged run
+        import unittest.mock
+        def fake_run(cmd, **kw):
+            return type("R", (), {"returncode": 2})()
+        with unittest.mock.patch.object(xpu_top.shutil, "which", lambda _: "/usr/bin/sudo"), \
+             unittest.mock.patch.object(xpu_top.subprocess, "run", fake_run):
+            self.assertEqual(xpu_top._reexec_as_root(["--once"]), 2)
+
+    def test_sudo_refusal_returns_none(self):
+        import unittest.mock
+        def fake_run(cmd, **kw):
+            return type("R", (), {"returncode": 1})()
+        with unittest.mock.patch.object(xpu_top.shutil, "which", lambda _: "/usr/bin/sudo"), \
+             unittest.mock.patch.object(xpu_top.subprocess, "run", fake_run):
+            self.assertIsNone(xpu_top._reexec_as_root(["--once"]))
+
+
+class TestSharedSmiRunner(unittest.TestCase):
+    def test_both_resolvers_spawn_xpu_smi_only_once(self):
+        # the README promises xpu-smi runs once at startup; the two resolvers
+        # used to spawn it separately
+        calls = []
+        out = "|   0  Intel(R) Arc(TM) Pro B  Off  |   29856MiB / 32656MiB |\n"
+        def runner(cmd, **kw):
+            calls.append(cmd)
+            return type("R", (), {"stdout": out})()
+        smi = xpu_top.shared_smi_runner(runner)
+        names = xpu_top.resolve_gpu_names([0], runner=smi)
+        totals = xpu_top.resolve_vram_totals([0], runner=smi)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(names[0], "Intel(R) Arc(TM) Pro B70")
+        self.assertEqual(totals[0], 32656 * 2**20)
 
 
 class FakeSampler:
@@ -1626,6 +1733,76 @@ class TestTuiRenderer(unittest.TestCase):
             self.assertTrue(r.state.dirty)
         finally:
             r._restore()
+
+
+    def test_paused_loop_sleeps_instead_of_spinning(self):
+        # regression: the sleep-loop condition excluded the paused state, so a
+        # paused dashboard burned a full core (measured: 2.0 s CPU over 2.0 s
+        # wall) - the one thing this monitor may not do
+        import signal, time
+        sampler = FakeSampler([self._snap()])
+        out = io.StringIO()
+        r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
+                                inp=BlockingStdin(), max_frames=99)
+        r.state.paused = True             # as if 'p' had been pressed
+        def stop(*a):
+            raise KeyboardInterrupt
+        old = signal.signal(signal.SIGALRM, stop)
+        signal.setitimer(signal.ITIMER_REAL, 1.0)
+        cpu0 = time.process_time()
+        try:
+            r.run()
+        except (KeyboardInterrupt, SystemExit):
+            pass
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+        self.assertLess(time.process_time() - cpu0, 0.5)   # a spin burns ~1.0 s
+
+    def test_r_arriving_during_the_sleep_phase_resets_peaks(self):
+        # regression: the sleep loop handled quit/watch/json but not reset, so
+        # an 'r' that arrived between frames was swallowed and the peaks lived
+        sampler = FakeSampler([self._snap()])
+        sampler.history.peaks[("GPU0", "fan")] = 9999.0   # a peak no tick can regenerate
+        out = io.StringIO()
+
+        class LateR:
+            """'r' becomes ready only during the sleep phase (second poll on)."""
+            def __init__(self):
+                self.polls = 0
+            def isatty(self): return True
+            def fileno(self): raise OSError
+            def input_pending(self):
+                self.polls += 1
+                return self.polls > 1
+            def read(self, n):
+                return "r" if self.polls == 2 else "q"
+
+        r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
+                                inp=LateR(), max_frames=99)
+        r.run()
+        # the 9999 peak was cleared by 'r'; the tick afterwards re-seeded only
+        # the current reading
+        self.assertEqual(sampler.history.peaks[("GPU0", "fan")], 673)
+
+    def test_theme_toggles_both_ways(self):
+        # regression: T set ascii_only=True but nothing ever restored it, so
+        # the second press stuck in ASCII glyphs
+        out = io.StringIO()
+        r = xpu_top.TuiRenderer(FakeSampler([self._snap()]),
+                                xpu_top.Style(False, False), 0.01, out=out,
+                                inp=FakeStdin(["T", "T", "q"]), max_frames=3)
+        r.run()
+        self.assertEqual(r.state.theme, 0)
+        self.assertFalse(r.style.ascii_only)
+
+        out2 = io.StringIO()
+        r2 = xpu_top.TuiRenderer(FakeSampler([self._snap()]),
+                                 xpu_top.Style(False, False), 0.01, out=out2,
+                                 inp=FakeStdin(["T", "q"]), max_frames=2)
+        r2.run()
+        self.assertTrue(r2.style.ascii_only)
+        self.assertIn("#", out2.getvalue())     # the themed frame really is ASCII
 
 
 class TestSelfCost(unittest.TestCase):
