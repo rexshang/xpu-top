@@ -271,7 +271,7 @@ class TestSysfsSource(FakeSysfsTestCase):
         root = pathlib.Path(self._tmp.name)
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            xpu_top.main(["--json", "--sysfs-root", str(root), "--proc-root",
+            xpu_top.main(["--json", "--no-all-procs", "--sysfs-root", str(root), "--proc-root",
                           str(root / "proc"), "--log", str(root / "e.log")])
         gpus = _json.loads(out.getvalue())["gpus"]
         self.assertTrue(any(g["watts"] is not None for g in gpus),
@@ -1215,6 +1215,11 @@ class TestFlagWiring(unittest.TestCase):
     def test_all_procs_flag_is_recorded(self):
         self.assertTrue(xpu_top.parse_args(["--all-procs"]).all_procs)
 
+    def test_all_procs_is_the_default_with_an_opt_out(self):
+        self.assertTrue(xpu_top.parse_args([]).all_procs)
+        self.assertTrue(xpu_top.parse_args(["--all-procs"]).all_procs)
+        self.assertFalse(xpu_top.parse_args(["--no-all-procs"]).all_procs)
+
     def test_theme_toggle_changes_ascii_glyphs(self):
         st = xpu_top.TuiState()
         xpu_top.handle_key("T", st)
@@ -1267,7 +1272,8 @@ class TestMain(unittest.TestCase):
         self._patch(root, cards=())
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            code = xpu_top.main(["--once", "--sysfs-root", str(root), "--log", str(root / "e.log")])
+            code = xpu_top.main(["--once", "--no-all-procs", "--sysfs-root", str(root),
+                                 "--log", str(root / "e.log")])
         self.assertEqual(code, 1)
         self.assertIn("GPU", buf.getvalue())
 
@@ -1277,7 +1283,7 @@ class TestMain(unittest.TestCase):
         self._patch(root)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            code = xpu_top.main(["--once", "--no-color", "--ascii",
+            code = xpu_top.main(["--once", "--no-color", "--ascii", "--no-all-procs",
                                  "--sysfs-root", str(root), "--proc-root", str(root / "proc"),
                                  "--log", str(root / "e.log")])
         self.assertIn(code, (0, 2, 3))
@@ -1289,7 +1295,8 @@ class TestMain(unittest.TestCase):
         self._patch(root)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            xpu_top.main(["--json", "--sysfs-root", str(root), "--proc-root", str(root / "proc"),
+            xpu_top.main(["--json", "--no-all-procs", "--sysfs-root", str(root),
+                          "--proc-root", str(root / "proc"),
                           "--log", str(root / "e.log")])
         d = _json.loads(buf.getvalue())
         self.assertEqual(len(d["gpus"]), 2)
@@ -1307,8 +1314,8 @@ class TestMain(unittest.TestCase):
         import io, contextlib, tempfile
         root = pathlib.Path(tempfile.mkdtemp())
         self._patch(root)
-        for argv, frag in ((["--once", "--interval", "99"], "--interval"),
-                           (["--once", "--history", "0"], "--history")):
+        for argv, frag in ((["--once", "--no-all-procs", "--interval", "99"], "--interval"),
+                           (["--once", "--no-all-procs", "--history", "0"], "--history")):
             buf = io.StringIO()
             with contextlib.redirect_stderr(buf):
                 code = xpu_top.main(argv)
@@ -1335,6 +1342,52 @@ class TestReexecRoot(unittest.TestCase):
         with unittest.mock.patch.object(xpu_top.shutil, "which", lambda _: "/usr/bin/sudo"), \
              unittest.mock.patch.object(xpu_top.subprocess, "run", fake_run):
             self.assertIsNone(xpu_top._reexec_as_root(["--once"]))
+
+    def test_child_exit_one_is_not_mistaken_for_a_sudo_refusal(self):
+        # regression: with all-procs on by default, a child exiting 1 (no Intel
+        # GPU) looked identical to `sudo -n` refusing, so the parent ran a
+        # second unprivileged copy and every error printed twice
+        import unittest.mock
+        codes = iter([1, 0])                    # the re-exec, then the probe
+        def fake_run(cmd, **kw):
+            return type("R", (), {"returncode": next(codes)})()
+        with unittest.mock.patch.object(xpu_top.shutil, "which", lambda _: "/usr/bin/sudo"), \
+             unittest.mock.patch.object(xpu_top.subprocess, "run", fake_run):
+            self.assertEqual(xpu_top._reexec_as_root(["--once"]), 1)
+
+    def _as_unprivileged(self):
+        """Pretend we are a non-root user with no re-exec already in flight."""
+        import contextlib, unittest.mock
+        env = {k: v for k, v in os.environ.items() if k != "XPU_TOP_REEXEC"}
+        stack = contextlib.ExitStack()
+        stack.enter_context(unittest.mock.patch.object(os, "geteuid", lambda: 1000))
+        stack.enter_context(unittest.mock.patch.dict(os.environ, env, clear=True))
+        return stack
+
+    def test_reexec_is_attempted_by_default_and_skipped_with_no_all_procs(self):
+        import unittest.mock
+        for argv, tried in ((["--interval", "99"], True),
+                            (["--no-all-procs", "--interval", "99"], False)):
+            with self.subTest(argv=argv):
+                mock = unittest.mock.Mock(return_value=None)
+                with unittest.mock.patch.object(xpu_top, "_reexec_as_root", mock), \
+                     self._as_unprivileged():
+                    # 99s is rejected right after the reexec block, so no sampler
+                    # is built and nothing real is spawned
+                    self.assertEqual(xpu_top.main(argv), 1)
+                self.assertEqual(mock.call_count, 1 if tried else 0)
+
+    def test_degraded_warning_is_silent_unless_all_procs_was_asked_for(self):
+        import unittest.mock, contextlib
+        for argv, warned in ((["--all-procs", "--interval", "99"], True),
+                             (["--interval", "99"], False)):
+            with self.subTest(argv=argv):
+                buf = io.StringIO()
+                with unittest.mock.patch.object(xpu_top, "_reexec_as_root",
+                                                lambda a: None), \
+                     self._as_unprivileged(), contextlib.redirect_stderr(buf):
+                    self.assertEqual(xpu_top.main(argv), 1)
+                self.assertEqual("degraded" in buf.getvalue(), warned)
 
 
 class TestSharedSmiRunner(unittest.TestCase):

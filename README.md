@@ -21,18 +21,26 @@ Stdlib-only Python ≥ 3.11. No pip packages, no venv.
 
 ## Privilege
 
-Unprivileged is fully functional:
+Seeing every process is the default: an unprivileged run re-execs itself through
+`sudo -n`, so the root-owned vLLM engines appear next to your own.
 
-| | unprivileged | root |
+| | unprivileged, no passwordless sudo | root, or after the re-exec |
 |---|---|---|
 | utilization | derived from GT C6 idle residency, tagged `[util: c6-derived]` | per-engine from the xe PMU, tagged `[util: pmu]` |
 | processes | your own only | all, including the root-owned vLLM engines |
 
-For the second row, note that `sudo`'s `secure_path` usually omits `~/.local/bin`:
+- If `sudo -n` cannot run without a password the re-exec is skipped and you get
+  your own processes only, quietly. Pass `--all-procs` explicitly if you want a
+  warning when that happens.
+- `--no-all-procs` never invokes `sudo` at all.
+- Where you have `NOPASSWD` sudo this means a plain `xpu-top` runs as root. Use
+  `--no-all-procs` if you would rather it did not.
+
+Note that `sudo`'s `secure_path` usually omits `~/.local/bin`:
 
 ```sh
 sudo ~/.local/bin/xpu-top        # or
-sudo -n python3 ./xpu-top --all-procs
+sudo -n python3 ./xpu-top
 ```
 
 ## Keys
@@ -65,7 +73,8 @@ idle card still outranks a silent sensor. `--sort KEY` sets it at startup
 ## Flags
 
 `--watch` `--once` `--json` `--csv` `--interval SEC` `--no-color` `--ascii`
-`--all-procs` `--selftest` `--install` `--log PATH` `--history N`
+`--all-procs` / `--no-all-procs` (all-procs is the default)
+`--selftest` `--install` `--log PATH` `--history N`
 `--sparkline` / `--no-sparkline` (default off)
 `--sort KEY` (`index|power|util|temp|share`, default `index`)
 `--version` `--help`

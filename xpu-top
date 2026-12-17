@@ -1537,7 +1537,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--interval", type=float, default=1.0, help="seconds between samples (0.2-10)")
     p.add_argument("--no-color", action="store_true")
     p.add_argument("--ascii", action="store_true", help="ASCII glyphs only, no colour")
-    p.add_argument("--all-procs", action="store_true", help="re-exec via sudo -n to see all processes")
+    p.add_argument("--all-procs", action="store_true", default=True,
+                   help="show every process, not just yours (default; re-execs via sudo -n)")
+    p.add_argument("--no-all-procs", dest="all_procs", action="store_false",
+                   help="show only your own processes; never re-exec via sudo")
     p.add_argument("--selftest", action="store_true", help="measure own cost and non-perturbation")
     p.add_argument("--install", action="store_true", help="symlink into ~/.local/bin and exit")
     p.add_argument("--log", default=None, help="event log path")
@@ -1587,16 +1590,20 @@ def main(argv=None) -> int:
                         format="%(asctime)s %(levelname)s %(message)s")
     if args.install:
         return install_symlink()
+    argv = list(argv if argv is not None else sys.argv[1:])
+    asked_for_all = "--all-procs" in argv
     if (args.all_procs and not os.environ.get("XPU_TOP_REEXEC")
             and hasattr(os, "geteuid") and os.geteuid() != 0):
-        forwarded = [a for a in (argv if argv is not None else sys.argv[1:])
-                     if a != "--all-procs"]
+        forwarded = [a for a in argv if a != "--all-procs"]
         code = _reexec_as_root(forwarded)
         if code is not None:
             return code                   # the root child produced the output;
                                           # 2/3 are its threshold verdict, not failure
-        print("--all-procs: could not re-exec via sudo -n; showing only your own "
-              "processes (degraded)", file=sys.stderr)
+        if asked_for_all:
+            # only complain when asked: with all-procs now the default, a box
+            # without passwordless sudo would otherwise warn on every single run
+            print("--all-procs: could not re-exec via sudo -n; showing only your own "
+                  "processes (degraded)", file=sys.stderr)
     if not 0.2 <= args.interval <= 10.0:
         print("--interval must be between 0.2 and 10 seconds", file=sys.stderr)
         return 1
@@ -1989,6 +1996,16 @@ def run_selftest(sampler: Sampler, ticks: int = 60, interval: float = 0.2) -> in
     return 1 if over else 0
 
 
+def _sudo_can_run(env) -> bool:
+    """True when `sudo -n` will really run a command instead of refusing."""
+    try:
+        return subprocess.run(["sudo", "-n", "true"], env=env,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
 def _reexec_as_root(argv) -> int | None:
     """Re-run this program as root so every process is visible.
 
@@ -1998,15 +2015,21 @@ def _reexec_as_root(argv) -> int | None:
     """
     if shutil.which("sudo") is None:
         return None
+    env = {**os.environ, "XPU_TOP_REEXEC": "1"}
     try:
         proc = subprocess.run(
             ["sudo", "-n", sys.executable, str(Path(__file__).resolve()), *argv],
-            env={**os.environ, "XPU_TOP_REEXEC": "1"})
+            env=env)
     except OSError:
         return None
     if proc.returncode in (0, 2, 3):
         return proc.returncode
-    return None                    # sudo -n refused (1), or the child died oddly
+    if proc.returncode == 1 and _sudo_can_run(env):
+        # 1 is ambiguous: sudo refusing, or the child's own verdict (no Intel
+        # GPU, bad --interval). Probe so a real child exit is not mistaken for
+        # a refusal, which would run a second unprivileged copy and print twice.
+        return 1
+    return None                    # sudo -n refused, or the child died oddly
 
 
 def install_symlink(link: Path = Path.home() / ".local/bin/xpu-top",
