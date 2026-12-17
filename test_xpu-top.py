@@ -528,12 +528,40 @@ class TestFdinfoSource(FakeProcTestCase):
         self.seed()
         first = self.src.scan(10.0, self.CARDS, ())
         d = self.proc / "142620" / "fdinfo" / "13"
+        # cycles are monotonic: the seed read rcs=100/total=1000, so the next
+        # sample must be higher (100 -> 150 over 1000 -> 2000 = a 5 % share)
         d.write_text(drm_fdinfo(client_id="9001", pdev="0000:09:00.0", vram=20000000,
-                                rcs=50, total_rcs=2000))
+                                rcs=150, total_rcs=2000))
         second = self.src.scan(11.0, self.CARDS, first.clients)
         gpu1 = [p for p in second.procs if p.card == "GPU1"]
         self.assertAlmostEqual(gpu1[0].engine_pct["rcs"], 5.0)
         self.assertAlmostEqual(gpu1[0].share_pct, 5.0)
+
+    def test_each_engine_tracks_its_own_counters(self):
+        # regression (real hardware, 2026-12-17): rcs/ccs/bcs shared one
+        # RatioMeter, so every engine's delta ran against the previous engine's
+        # counters. The xe driver reports the same device-wide total for all
+        # engines, so ccs/bcs always hit a zero denominator (0.0) and rcs
+        # compared its flat 0 against bcs's positive count (negative -> None):
+        # the process table read -/0.0/0.0/0.0 at 100 % GPU load.
+        self.seed()
+        self.add_drm_proc(170000, {13: drm_fdinfo(client_id="31337",
+                                                  pdev="0000:05:00.0", vram=1000,
+                                                  rcs=0, ccs=5000, bcs=1000,
+                                                  total_rcs=10000)})
+        # 3 slots, 2 refreshed per tick: 170000 is sampled at t=11 (baseline),
+        # then the fdinfo moves and t=12 computes the deltas
+        first = self.src.scan(10.0, self.CARDS, ())
+        second = self.src.scan(11.0, self.CARDS, first.clients)
+        d = self.proc / "170000" / "fdinfo" / "13"
+        d.write_text(drm_fdinfo(client_id="31337", pdev="0000:05:00.0", vram=1000,
+                                rcs=0, ccs=6000, bcs=1010, total_rcs=20000))
+        third = self.src.scan(12.0, self.CARDS, second.clients)
+        p = [q for q in third.procs if q.pid == 170000][0]
+        self.assertEqual(p.engine_pct["rcs"], 0.0)         # idle engine, not unknown
+        self.assertAlmostEqual(p.engine_pct["ccs"], 10.0)  # 1000 of 10000 cycles
+        self.assertAlmostEqual(p.engine_pct["bcs"], 0.1)   # 10 of 10000
+        self.assertAlmostEqual(p.share_pct, 10.0)
 
     def test_partial_visibility_is_labelled_not_hidden(self):
         self.seed()

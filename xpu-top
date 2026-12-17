@@ -700,7 +700,7 @@ class FdinfoSource:
         self._slots: list[tuple[int, int, str]] = []   # (pid, fd, client_id)
         self._pids: frozenset[str] = frozenset()
         self._ticks = 0
-        self._meters: dict[tuple[str, str], RatioMeter] = {}
+        self._meters: dict[tuple[str, str, str], RatioMeter] = {}   # (pdev, client_id, engine)
 
     # -- discovery -----------------------------------------------------
     def _current_pids(self) -> frozenset[str]:
@@ -750,6 +750,12 @@ class FdinfoSource:
         live = {self._slot_key(pid, fd, cid) for pid, fd, cid in slots}
         for key in [k for k in self._last_state if k not in live]:
             del self._last_state[key]      # process gone: stop reporting it
+            self._last_engine.pop(key, None)
+        # meters outlive their client (a new fd means a new client_id): drop
+        # the ones no live slot references so a churning box cannot grow them
+        alive_clients = {(s.pdev, s.client_id) for s in self._last_state.values()}
+        for key in [k for k in self._meters if (k[0], k[1]) not in alive_clients]:
+            del self._meters[key]
         self._pids = self._current_pids()
 
     # -- sampling ------------------------------------------------------
@@ -816,7 +822,15 @@ class FdinfoSource:
             if key in refreshed:
                 engine_pct: dict[str, float | None] = {}
                 for engine in self.ENGINES:
-                    meter = self._meters.setdefault((client.pdev, client.client_id),
+                    # the engine belongs in the key: without it every engine
+                    # shared one RatioMeter, so each delta ran against the
+                    # previous engine's counters. The xe driver reports the
+                    # same device-wide total for all engines, so ccs/bcs then
+                    # always hit a zero denominator (0.0) and rcs compared
+                    # its flat 0 against bcs's positive count (negative ->
+                    # None) - the process table showed -/0.0/0.0/0.0 at 100 %
+                    # GPU load.
+                    meter = self._meters.setdefault((client.pdev, client.client_id, engine),
                                                     RatioMeter(zero_den_is_zero=True))
                     engine_pct[engine] = meter.update(client.cycles[engine],
                                                       client.totals[engine], t)
