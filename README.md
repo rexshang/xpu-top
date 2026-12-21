@@ -1,11 +1,12 @@
 # xpu-top
 
 An `htop`-style live monitor for Intel Arc GPUs on Linux. Power, utilization,
-temperatures, clocks, throttle reasons, fan, VRAM and per-process attribution —
-with the provenance of every number on screen.
+temperatures, clocks, throttle reasons, fan and VRAM — with optional per-process
+attribution and the provenance of every number on screen.
 
 ```
-xpu-top                # full-screen dashboard (default)
+xpu-top                # GPU panels only (default)
+xpu-top --processes    # include per-process attribution
 xpu-top --watch        # streaming blocks, safe in pipes and small panes
 xpu-top --once         # one plain-text snapshot, exit code carries the verdict
 xpu-top --once --json  # machine-readable
@@ -19,28 +20,32 @@ xpu-top --once --json  # machine-readable
 
 Stdlib-only Python ≥ 3.11. No pip packages, no venv.
 
-## Privilege
+## Process visibility and privilege
 
-Seeing every process is the default: an unprivileged run re-execs itself through
-`sudo -n`, so the root-owned vLLM engines appear next to your own.
+Process rows and process JSON are hidden by default. Use `--processes` to opt in.
+`--all-procs` remains the default for process visibility: an unprivileged run
+re-execs itself through `sudo -n`, so when process rows are enabled, root-owned
+vLLM engines appear next to your own. `--no-all-procs` disables that re-exec.
 
 | | unprivileged, no passwordless sudo | root, or after the re-exec |
 |---|---|---|
 | utilization | derived from GT C6 idle residency, tagged `[util: c6-derived]` | per-engine from the xe PMU, tagged `[util: pmu]` |
-| processes | your own only | all, including the root-owned vLLM engines |
+| process rows | hidden unless `--processes`; then your own only | hidden unless `--processes`; then all, including root-owned engines |
 
+- To show only your own processes: `xpu-top --no-all-procs --processes`.
+- To show every process: `xpu-top --processes --all-procs`.
 - If `sudo -n` cannot run without a password the re-exec is skipped and you get
-  your own processes only, quietly. Pass `--all-procs` explicitly if you want a
-  warning when that happens.
+  your own processes only, quietly. Process rows still require `--processes`.
+  Pass `--all-procs` explicitly if you want a warning when that happens.
 - `--no-all-procs` never invokes `sudo` at all.
-- Where you have `NOPASSWD` sudo this means a plain `xpu-top` runs as root. Use
-  `--no-all-procs` if you would rather it did not.
+- Where you have `NOPASSWD` sudo this means a plain `xpu-top` runs as root, even
+  though process rows are hidden. Use `--no-all-procs` if you would rather it did not.
 
 Note that `sudo`'s `secure_path` usually omits `~/.local/bin`:
 
 ```sh
-sudo ~/.local/bin/xpu-top        # or
-sudo -n python3 ./xpu-top
+sudo ~/.local/bin/xpu-top --processes        # or
+sudo -n python3 ./xpu-top --processes
 ```
 
 ## Keys
@@ -73,6 +78,7 @@ idle card still outranks a silent sensor. `--sort KEY` sets it at startup
 ## Flags
 
 `--watch` `--once` `--json` `--csv` `--interval SEC` `--no-color` `--ascii`
+`--processes` / `--no-processes` (default: process rows hidden)
 `--all-procs` / `--no-all-procs` (all-procs is the default)
 `--selftest` `--install` `--log PATH` `--history N`
 `--sparkline` / `--no-sparkline` (default off)
@@ -103,8 +109,8 @@ Two labels are load-bearing:
 - `[util: pmu]` vs `[util: c6-derived]` — where utilization came from
 - `Σ visible clients` — the VRAM *used* figure is the sum over DRM clients this
   process can see. Unprivileged that is a lower bound, and it is labelled as such
-  rather than quietly wrong. The header bar and the process rows read the same
-  number, so they cannot disagree.
+  rather than quietly wrong. When `--processes` is enabled, the header bar and
+  the process rows read the same number, so they cannot disagree.
 
 Anything unreadable is `—` with a reason, never `0`. `degraded:` lines name what
 is missing and why (e.g. `pmu(EACCES)` when the PMU needs root).
@@ -131,8 +137,8 @@ monitor-on vs monitor-off differing by ~1 W (inside the run-to-run noise of a
 
 Getting there was mostly about not re-reading things that cannot change: firmware
 thresholds and labels are read once per card, VRAM channel sensors are swept every
-tenth tick, `/proc` discovery only scans pids it has not seen, and the per-process
-panel is refreshed round-robin — because a single xe `fdinfo` read costs ~450 µs of
+tenth tick, `/proc` discovery only scans pids it has not seen, and process
+sampling (also used for VRAM) is refreshed round-robin — because a single xe `fdinfo` read costs ~450 µs of
 driver-side per-client accounting. See `notes/hardware-facts.md` for the measured
 per-operation costs.
 

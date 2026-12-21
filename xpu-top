@@ -1291,19 +1291,22 @@ KEY_HINTS = ("q quit · p pause · s sort · T theme · +/- interval · 1/2 pin 
 
 def footer(cost: CostInfo | None, log_path: str | None, width: int, style: Style,
            sort_key: str | None = None) -> str:
+    status = ""
     if cost is not None:
-        perf = (f"mon {cost.tick_ms:.2f} ms/tick · RSS {cost.rss_kib // 1024} MiB · "
-                f"{cost.cpu_pct:.2f} % cpu")
-    else:
-        perf = "mon —"
-    log = f" · log {log_path}" if log_path else ""
+        status = (f"mon {cost.tick_ms:.2f} ms/tick · RSS {cost.rss_kib // 1024} MiB · "
+                  f"{cost.cpu_pct:.2f} % cpu")
+    if log_path:
+        status += (" · " if status else "") + f"log {log_path}"
     hints = KEY_HINTS if sort_key is None else KEY_HINTS.replace("s sort", f"s sort:{sort_key}")
-    return style.paint(f"{perf}{log}", COLORS["dim"]) + "\n" + style.paint(hints, COLORS["dim"])
+    hint_text = style.paint(hints, COLORS["dim"])
+    if not status:
+        return hint_text
+    return style.paint(status, COLORS["dim"]) + "\n" + hint_text
 
 
 def render_once(snap: Snapshot, hist: History, cost: CostInfo | None, width: int,
                 style: Style, sticky: Sequence[str] = (), show_spark: bool = True,
-                sort_key: str | None = None) -> str:
+                sort_key: str | None = None, show_processes: bool = False) -> str:
     out: list[str] = []
     for i, gpu in enumerate(snap.gpus):
         if i:
@@ -1312,16 +1315,17 @@ def render_once(snap: Snapshot, hist: History, cost: CostInfo | None, width: int
     if sticky:                       # persists until the condition recovers
         out.append(style.paint("⚠ " + " · ".join(sticky), COLORS["red"]))
     out.append("")
-    # cap process rows to what fits: table grows only up to the terminal height
-    max_rows = max(3, min(12, shutil.get_terminal_size((100, 24)).lines - len(out) - 4))
-    out += process_table(snap.procs, width, style, max_rows=max_rows)
+    if show_processes:
+        # cap process rows to what fits: table grows only up to the terminal height
+        max_rows = max(3, min(12, shutil.get_terminal_size((100, 24)).lines - len(out) - 4))
+        out += process_table(snap.procs, width, style, max_rows=max_rows)
     if snap.degraded:
         out.append(style.paint("degraded: " + ", ".join(snap.degraded), COLORS["yellow"]))
     out.append(footer(cost, None, width, style, sort_key=sort_key))
     return "\n".join(out)
 
 
-def to_json(snap: Snapshot, sticky: Sequence[str] = ()) -> str:
+def to_json(snap: Snapshot, sticky: Sequence[str] = (), include_procs: bool = False) -> str:
     gpus = []
     for gpu in snap.gpus:
         gpus.append({
@@ -1344,9 +1348,9 @@ def to_json(snap: Snapshot, sticky: Sequence[str] = ()) -> str:
     return json.dumps({
         "wall": snap.wall,
         "gpus": gpus,
-        "procs": [{"pid": p.pid, "user": p.user, "command": p.command, "card": p.card,
-                   "vram_bytes": p.vram_bytes, "engine_pct": p.engine_pct,
-                   "share_pct": p.share_pct} for p in snap.procs],
+        "procs": ([{"pid": p.pid, "user": p.user, "command": p.command, "card": p.card,
+                    "vram_bytes": p.vram_bytes, "engine_pct": p.engine_pct,
+                    "share_pct": p.share_pct} for p in snap.procs] if include_procs else []),
         "degraded": list(snap.degraded),
         "sticky": list(sticky),
     }, indent=2)
@@ -1507,7 +1511,8 @@ class WatchRenderer:
     """Streaming mode: safe in pipes, small panes and CI logs."""
 
     def __init__(self, sampler: Sampler, style: Style, log: EventLog, out=None,
-                 interval: float | None = None, max_blocks: int | None = None) -> None:
+                 interval: float | None = None, max_blocks: int | None = None,
+                 show_processes: bool = False) -> None:
         self.sampler = sampler
         self.style = style
         self.log = log
@@ -1518,6 +1523,7 @@ class WatchRenderer:
         self.out = out or sys.stdout
         self.interval = interval or sampler.interval
         self.max_blocks = max_blocks
+        self.show_processes = show_processes
         self.blocks = 0
 
     def run(self) -> int:
@@ -1528,7 +1534,8 @@ class WatchRenderer:
             self.out.write("\x1b[2J\x1b[H" if self.out.isatty() else "")
             self.out.write(render_once(snap, self.sampler.history, None, width, self.style,
                                        sticky=self.sampler.watcher.sticky(),
-                                       show_spark=getattr(self.sampler, 'sparkline', True)))
+                                       show_spark=getattr(self.sampler, 'sparkline', True),
+                                       show_processes=self.show_processes))
             self.out.write("\n\n")
             self.out.flush()
             self.blocks += 1
@@ -1555,6 +1562,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="show every process, not just yours (default; re-execs via sudo -n)")
     p.add_argument("--no-all-procs", dest="all_procs", action="store_false",
                    help="show only your own processes; never re-exec via sudo")
+    p.add_argument("--processes", dest="show_processes", action="store_true", default=False,
+                   help="show per-process attribution (default: hidden)")
+    p.add_argument("--no-processes", dest="show_processes", action="store_false",
+                   help="hide per-process attribution (default)")
     p.add_argument("--selftest", action="store_true", help="measure own cost and non-perturbation")
     p.add_argument("--install", action="store_true", help="symlink into ~/.local/bin and exit")
     p.add_argument("--log", default=None, help="event log path")
@@ -1648,20 +1659,23 @@ def main(argv=None) -> int:
         time.sleep(min(args.interval, 0.5))
         snap = sampler.tick()
         if args.json:
-            print(to_json(snap, sticky=sampler.watcher.sticky()))
+            print(to_json(snap, sticky=sampler.watcher.sticky(),
+                          include_procs=args.show_processes))
         elif args.csv:
             print(to_csv(snap))
         else:
             print(render_once(snap, sampler.history, None, 100, Style(False, True),
                               sticky=sampler.watcher.sticky(),
-                              show_spark=args.sparkline))
+                              show_spark=args.sparkline,
+                              show_processes=args.show_processes))
         return exit_code_for(sampler.watcher)
 
     tty_ok = sys.stdout.isatty() and os.environ.get("TERM", "") not in ("", "dumb")
     want_tui = not args.watch and tty_ok and not args.ascii
     if args.watch or not tty_ok or args.ascii or not want_tui:
-        return WatchRenderer(sampler, style, log).run()
-    return TuiRenderer(sampler, style, args.interval, args.sort).run()
+        return WatchRenderer(sampler, style, log, show_processes=args.show_processes).run()
+    return TuiRenderer(sampler, style, args.interval, args.sort,
+                       show_processes=args.show_processes).run()
 
 
 class TuiState:
@@ -1770,7 +1784,7 @@ CURSOR_DOWN = "\x1b[B"
 class TuiRenderer:
     def __init__(self, sampler: Sampler, style: Style, interval: float = 1.0,
                  sort_key: str = "index", out=None, inp=None,
-                 max_frames: int | None = None) -> None:
+                 max_frames: int | None = None, show_processes: bool = False) -> None:
         self.sampler = sampler
         self.style = style
         self._base_style = style    # theme 0 renders with this; T toggles away from it
@@ -1779,6 +1793,7 @@ class TuiRenderer:
         self.out = out or sys.stdout
         self.inp = inp or sys.stdin
         self.max_frames = max_frames
+        self.show_processes = show_processes
         self.frames = 0
         self.last_snapshot: Snapshot | None = None
         self._last_width: int | None = None
@@ -1859,7 +1874,8 @@ class TuiRenderer:
             self.sampler.history.reset_peaks()
         elif action == "json" and self.last_snapshot is not None:
             print(to_json(self.last_snapshot,
-                          sticky=self.sampler.watcher.sticky()), file=sys.stderr)
+                          sticky=self.sampler.watcher.sticky(),
+                          include_procs=self.show_processes), file=sys.stderr)
         return action or None
 
     # -- frame loop ----------------------------------------------------
@@ -1919,7 +1935,8 @@ class TuiRenderer:
         lines = render_once(ordered, self.sampler.history, None, width, self.style,
                             sticky=self.sampler.watcher.sticky(),
                             show_spark=getattr(self.sampler, 'sparkline', True),
-                            sort_key=self.state.sort_key).splitlines()
+                            sort_key=self.state.sort_key,
+                            show_processes=self.show_processes).splitlines()
         if self._last_width is not None and width != self._last_width:
             # The previous frame was laid out for a different width; its rows
             # now wrap/clip differently and per-row erases cannot undo that,

@@ -819,6 +819,19 @@ class TestRenderOnce(unittest.TestCase):
         self.assertNotIn("0.0 W", out)
         self.assertNotIn(" 0.0%", out)
 
+    def test_process_table_is_opt_in(self):
+        proc = xpu_top.ProcSample(141102, "root", "VLLM::EngineCore", "GPU0",
+                                  29_680_000_000, {"rcs": 0.0}, 0.0)
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (proc,), ())
+        style = xpu_top.Style(color=False, ascii_only=True)
+        hidden = xpu_top.render_once(snap, xpu_top.History(), None, 100, style)
+        self.assertNotIn("PROCESSES", hidden)
+        self.assertNotIn("141102", hidden)
+        shown = xpu_top.render_once(snap, xpu_top.History(), None, 100, style,
+                                    show_processes=True)
+        self.assertIn("PROCESSES", shown)
+        self.assertIn("141102", shown)
+
     def test_fan_bar_scales_to_session_peak_and_is_labelled_as_such(self):
         # the driver exposes no fan maximum, so the bar scales to the session
         # peak and the limit column says "pk" - never a fake hardware limit
@@ -964,6 +977,16 @@ class TestRenderOnce(unittest.TestCase):
         self.assertIn("q quit", out)
         self.assertIn("0.28 ms/tick", out)
 
+    def test_footer_omits_monitor_placeholder_without_cost(self):
+        style = xpu_top.Style(color=False, ascii_only=True)
+        out = xpu_top.footer(None, None, 100, style)
+        self.assertNotIn("mon", out)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertIn("q quit", out)
+        log_only = xpu_top.footer(None, "/tmp/xpu-top-events.log", 100, style)
+        self.assertNotIn("mon", log_only)
+        self.assertIn("log /tmp/xpu-top-events.log", log_only)
+
 
 class TestHistory(unittest.TestCase):
     def test_ring_is_bounded_and_keeps_recent(self):
@@ -1006,6 +1029,14 @@ class TestToJson(unittest.TestCase):
     def test_none_metrics_serialize_as_null(self):
         snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(watts=None, util=None),), (), ())
         self.assertIsNone(json.loads(xpu_top.to_json(snap))["gpus"][0]["watts"])
+
+    def test_processes_are_opt_in(self):
+        proc = xpu_top.ProcSample(141102, "root", "VLLM::EngineCore", "GPU0",
+                                  29_680_000_000, {"rcs": 0.0}, 0.0)
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (proc,), ())
+        self.assertEqual(json.loads(xpu_top.to_json(snap))["procs"], [])
+        shown = json.loads(xpu_top.to_json(snap, include_procs=True))
+        self.assertEqual(shown["procs"][0]["pid"], 141102)
 
 
 class FakePmu:
@@ -1248,6 +1279,11 @@ class TestFlagWiring(unittest.TestCase):
         self.assertTrue(xpu_top.parse_args(["--all-procs"]).all_procs)
         self.assertFalse(xpu_top.parse_args(["--no-all-procs"]).all_procs)
 
+    def test_processes_are_opt_in(self):
+        self.assertFalse(xpu_top.parse_args([]).show_processes)
+        self.assertTrue(xpu_top.parse_args(["--processes"]).show_processes)
+        self.assertFalse(xpu_top.parse_args(["--processes", "--no-processes"]).show_processes)
+
     def test_theme_toggle_changes_ascii_glyphs(self):
         st = xpu_top.TuiState()
         xpu_top.handle_key("T", st)
@@ -1316,6 +1352,21 @@ class TestMain(unittest.TestCase):
                                  "--log", str(root / "e.log")])
         self.assertIn(code, (0, 2, 3))
         self.assertIn("GPU0", buf.getvalue())
+        self.assertNotIn("PROCESSES", buf.getvalue())
+
+    def test_once_processes_flag_is_opt_in(self):
+        import tempfile, io, contextlib
+        root = pathlib.Path(tempfile.mkdtemp())
+        self._patch(root)
+        for extra, expected in (([], False), (["--processes"], True)):
+            with self.subTest(extra=extra):
+                buf = io.StringIO()
+                argv = ["--once", "--no-color", "--ascii", "--no-all-procs",
+                        "--sysfs-root", str(root), "--proc-root", str(root / "proc"),
+                        "--log", str(root / "e.log"), *extra]
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    xpu_top.main(argv)
+                self.assertEqual("PROCESSES" in buf.getvalue(), expected)
 
     def test_json_mode_emits_valid_json(self):
         import tempfile, io, contextlib, json as _json
@@ -1335,7 +1386,8 @@ class TestMain(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             with self.assertRaises(SystemExit):
                 xpu_top.main(["--help"])
-        for flag in ("--watch", "--once", "--json", "--selftest", "--install", "--all-procs"):
+        for flag in ("--watch", "--once", "--json", "--selftest", "--install", "--all-procs",
+                     "--processes"):
             self.assertIn(flag, buf.getvalue())
 
     def test_bad_interval_and_history_are_rejected_before_sampling(self):
