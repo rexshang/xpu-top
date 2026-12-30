@@ -115,6 +115,11 @@ Two labels are load-bearing:
 Anything unreadable is `—` with a reason, never `0`. `degraded:` lines name what
 is missing and why (e.g. `pmu(EACCES)` when the PMU needs root).
 
+The `vram` temperature (and the `vram ch` range) can sit unchanged for many
+seconds while `pkg`/`mctrl`/`pcie` move: on this driver the VRAM sensors only
+refresh occasionally in sysfs, and xpu-top reports what sysfs holds. When a
+refresh lands, `vram` equals the hottest channel.
+
 ## Threshold events
 
 Crossings are appended to `~/.local/state/xpu-top/events.log` as JSONL

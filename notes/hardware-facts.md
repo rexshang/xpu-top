@@ -9,7 +9,7 @@ Measured/verified 2026-10-04 against the real cards. Consult this before touchin
 | GPU0 | `0000:05:00.0`, hwmon3, container `b70-sm1-card0` → `127.0.0.1:8001`, `ZE_AFFINITY_MASK=0` |
 | GPU1 | `0000:09:00.0`, hwmon2, container `b70-sm1-card1` → `127.0.0.1:8002` |
 | Spec | 32 GiB, PL1 230 W, PL2 460 W, 16 VRAM channels, tile0/gt0 |
-| Driver | `xe`, kernel 7.0.0-34 |
+| Driver | `xe`, kernel 7.0.14 (hand-built, final 7.0 patch; Ubuntu 26.04's 7.0.0-56 is the distro line) |
 
 The two cards do **not** share an upstream bridge: `xe` logs "cannot be used for
 peer-to-peer DMA" for every transfer between them. Unrelated to thermals.
@@ -35,10 +35,11 @@ Only `temp2_max` exists; `tempN_max` for N≠2 does not (probing it costs a fail
 `rp0_freq`, `power_profile`; `freq0/throttle/reasons` plus per-reason flags
 (`reason_pl1`, `pl2`, `pl4`, `thermal`, `prochot`, `ratl`, `vr_tdc`, `vr_thermalert`).
 
-Two measured anomalies to remember:
+Three measured anomalies to remember:
 - **`act_freq` reads 0** on this driver even under load.
 - **`cur_freq` pins to `rpn`** (400 MHz) under load, so it is the *requested* floor, not
   the running clock.
+- **VRAM sensors (`temp3` + `temp6..21`) refresh only occasionally at driver level.** Measured 2026-12-28: over 180 s, `temp3` stayed at 80 °C (card0) / 68 °C (card1) and all 16 channels were unchanged (one channel blip), while `temp2`/`temp4`/`temp5` moved every few seconds. Fresh opens, retained fds and 20 ms burst-polling all returned the identical frozen values, and `xpu-smi` reported the same stale memory temperature — so xpu-top is faithfully showing what sysfs holds; it reads `temp3` every tick. When the driver does refresh, `temp3` equals the hottest channel. Expect `vram` to sit at a stale, often hotter value for many seconds while pkg/mctrl/pcie fall live; that is not a monitor bug.
 
 `device/tile0/gt0/gtidle/gt0/idle_residency_ms` + `idle_status` (`gt-c6`) is the
 unprivileged utilization fallback: `100 − Δidle_ms/Δt`.

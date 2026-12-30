@@ -221,8 +221,6 @@ class SysfsSource:
         self.card_of: dict[int, int] = {}
         self._static: dict[tuple[int, str], str | None] = {}
         self._attrs: dict[int, dict[str, str]] = {}
-        self._channel_temps: dict[int, tuple[Temp, ...]] = {}
-        self._channel_ticks: dict[int, int] = {}
 
     # -- discovery -----------------------------------------------------
     def indices(self) -> list[int]:
@@ -452,17 +450,13 @@ class SysfsSource:
         self._bdfs[card] = value
         return value
 
-    CHANNEL_EVERY = 10
-
-    def _channel_due(self, card: int) -> bool:
-        ticks = self._channel_ticks.get(card, 0) + 1
-        self._channel_ticks[card] = ticks
-        return ticks % self.CHANNEL_EVERY == 1
-
     def _temps(self, card: int, attrs: dict[str, str]) -> tuple[Temp, ...]:
-        """pkg/vram/mctrl/pcie every tick; the 16 per-channel sensors are swept
-        every CHANNEL_EVERY ticks and their finished Temps reused as-is, so the
-        steady-tick cost is four reads instead of eighty."""
+        """All 20 sensors every tick. The 16 per-channel sensors used to be
+        swept only every 10th tick to shave ~0.18 ms/tick, but that made the
+        `vram ch` footnote up to 9 ticks staler than the live `vram` row: when
+        the driver refreshed temp3 the panel showed e.g. 86 \u00b0C against a
+        much cooler, stale channel range. The sweep is ~0.2 ms; freshness
+        beats it."""
         primary = [Temp(
             label=self._read(card, f"temp{n}_label", attrs[f"temp{n}_label"]) or f"temp{n}",
             celsius=self._millis(card, f"temp{n}_input", attrs[f"temp{n}_input"]),
@@ -472,18 +466,14 @@ class SysfsSource:
                           if n == 2 else None),
         ) for n in (2, 3, 4, 5)]
 
-        sweep = self._channel_due(card)      # always counted, so first-call
-        cached = self._channel_temps.get(card)   # priming counts as tick 1
-        if sweep or cached is None:
-            cached = tuple(Temp(
-                label=self._read(card, f"temp{n}_label", attrs[f"temp{n}_label"]) or f"temp{n}",
-                celsius=self._millis(card, f"temp{n}_input", attrs[f"temp{n}_input"]),
-                crit=self._millis(card, f"temp{n}_crit", attrs[f"temp{n}_crit"]),
-                emergency=self._millis(card, f"temp{n}_emergency", attrs[f"temp{n}_emergency"]),
-                advisory_max=None,
-            ) for n in range(6, 22))
-            self._channel_temps[card] = cached
-        return tuple(primary) + cached
+        channels = tuple(Temp(
+            label=self._read(card, f"temp{n}_label", attrs[f"temp{n}_label"]) or f"temp{n}",
+            celsius=self._millis(card, f"temp{n}_input", attrs[f"temp{n}_input"]),
+            crit=self._millis(card, f"temp{n}_crit", attrs[f"temp{n}_crit"]),
+            emergency=self._millis(card, f"temp{n}_emergency", attrs[f"temp{n}_emergency"]),
+            advisory_max=None,
+        ) for n in range(6, 22))
+        return tuple(primary) + channels
 
 PERF_EVENT_OPEN = 298  # x86_64 syscall number
 
@@ -1959,7 +1949,7 @@ class TuiRenderer:
 # Measured floors on this box (xe driver on Arc Pro B70), not guesses:
 #   hwmon attribute read  ~40 us   (sysfs, xe hwmon handler does work per read)
 #   /proc fdinfo read    ~450 us  (driver-side per-client memory accounting)
-#   16-sensor vram sweep  ~0.7 ms (amortized over CHANNEL_EVERY ticks)
+#   16-sensor vram sweep  ~0.2 ms (every tick; see SysfsSource._temps)
 #   /proc readlink sweep ~50 ms    (amortized: only new pids, full sweep rarely)
 # A tick that shows 4 primary temps + power + clocks + throttle + fan + one DRM
 # client therefore cannot go below ~2 ms; the budget below is 3x that, i.e.

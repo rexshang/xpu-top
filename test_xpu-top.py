@@ -115,8 +115,6 @@ class FakeSysfsTestCase(unittest.TestCase):
 
 
 class TestSysfsSource(FakeSysfsTestCase):
-    CHANNEL_EVERY = 10
-
     def setUp(self):
         super().setUp()
         self.src = xpu_top.SysfsSource(root=self.root)
@@ -198,26 +196,28 @@ class TestSysfsSource(FakeSysfsTestCase):
         gpu = src.sample(0, meters, 11.0)
         self.assertAlmostEqual({t.label: t for t in gpu.temps}["pkg"].crit, 100.0)
 
-    def test_vram_channels_are_sampled_at_a_lower_rate(self):
+    def test_vram_channels_are_read_every_tick(self):
+        # regression: sweeping channels only every 10th tick left the
+        # `vram ch` footnote up to 9 ticks staler than the live `vram` row,
+        # so a driver refresh of temp3 showed 86 C against a much cooler
+        # stale channel range. Every tick must read all 16 channels.
         reads = []
         real = self.src._read_uncached
         self.src._read_uncached = lambda i, k, p: (reads.append(k), real(i, k, p))[1]
-        for tick in range(self.CHANNEL_EVERY):
-            self.src.sample(0, self.meters, 10.0 + tick)
+        self.src.sample(0, self.meters, 10.0)
+        reads.clear()
+        self.src.sample(0, self.meters, 11.0)
         channel_reads = [k for k in reads if k.startswith("temp") and
                          k.endswith("_input") and k not in ("temp2_input", "temp3_input",
                                                             "temp4_input", "temp5_input")]
-        # one 16-sensor sweep per CHANNEL_EVERY ticks, not one per tick
-        self.assertEqual(len(channel_reads), 16)  # one 16-sensor sweep per 10 ticks
+        self.assertEqual(sorted(channel_reads),
+                         sorted(f"temp{n}_input" for n in range(6, 22)))
 
-    def test_channel_values_persist_between_sweeps(self):
+    def test_channel_values_track_sysfs_on_the_next_tick(self):
         self.src.sample(0, self.meters, 10.0)
         hw = self.root / "card0" / "device" / "hwmon" / "hwmon0"
         (hw / "temp21_input").write_text("90000\n")
-        for tick in range(1, self.CHANNEL_EVERY):
-            temps = {t.label: t for t in self.src.sample(0, self.meters, 10.0 + tick).temps}
-            self.assertIsNotNone(temps["vram_ch_15"].celsius)
-        temps = {t.label: t for t in self.src.sample(0, self.meters, 20.0).temps}
+        temps = {t.label: t for t in self.src.sample(0, self.meters, 11.0).temps}
         self.assertAlmostEqual(temps["vram_ch_15"].celsius, 90.0)
 
     def test_dynamic_attributes_are_read_every_tick(self):
