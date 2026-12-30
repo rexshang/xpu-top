@@ -59,11 +59,18 @@ unprivileged utilization fallback: `100 − Δidle_ms/Δt`.
 Config layout: `event` bits 0–11, `engine_instance` 12–19, `engine_class` 20–27,
 `function` 44–59, `gt` 60–63 → `event | (instance << 12) | (class << 20)`.
 
-Valid `(engine_class, instance)`: **(0,0) rcs0, (1,0) ccs0, (4,0) bcs0**; every other
-combination returns `ENOENT`. `engine-total-ticks` advances at ≈19.2 M/s.
+Valid `(engine_class, instance)`: **(0,0) rcs0, (1,0) bcs0, (4,0) ccs0** (UAPI
+`DRM_XE_ENGINE_CLASS_*`; an earlier note had ccs and bcs swapped); every other
+combination on gt0 returns `ENOENT`. `engine-total-ticks` advances at ≈19.2 M/s.
 `perf_event_open` needs the **full 144-byte `perf_event_attr`** and root
 (`perf_event_paranoid=4`). Under a vLLM request, ccs0 and bcs0 read 100 % busy while
 rcs0 stays at 0.
+
+An open engine event holds `xe_force_wake_get(XE_FW_GT)` and a runtime-PM
+reference (`xe_pmu.c`), so C6 residency stops advancing. Perf counts start at 0
+on open, but the `xe:xe_guc_engine_activity` tracepoint carries the cumulative
+`active + total` and `quanta`. Sampling all three engines that way costs ≈0.8 ms
+per card.
 
 ## Per-process accounting (`/proc/<pid>/fdinfo/<fd>`)
 

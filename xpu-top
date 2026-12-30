@@ -4,16 +4,20 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import errno
+import fcntl
 import json
 import logging
+import mmap
 import os
 import pwd
 import re
 import select
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -28,8 +32,9 @@ from pathlib import Path
 
 __version__ = "0.1.0"
 
-# engine name -> xe PMU engine_class (measured on this box; other classes ENOENT)
-ENGINE_CLASS = {"rcs": 0, "ccs": 1, "bcs": 4}
+# engine name -> xe PMU engine_class, which is the UAPI numbering in
+# include/uapi/drm/xe_drm.h (DRM_XE_ENGINE_CLASS_RENDER=0, COPY=1, COMPUTE=4)
+ENGINE_CLASS = {"rcs": 0, "ccs": 4, "bcs": 1}
 
 
 @dataclass(frozen=True)
@@ -183,7 +188,8 @@ def _is_static(key: str) -> bool:
 
 def read_text(path: Path) -> str | None:
     try:
-        with open(path) as f:
+        # /proc/<pid>/cmdline is arbitrary bytes, not necessarily UTF-8
+        with open(path, errors="replace") as f:
             return f.read().strip()
     except OSError:
         return None
@@ -208,6 +214,9 @@ class CardMeters:
         self.c6 = RateMeter()
 
 
+BDF_RE = re.compile(r"[0-9a-fA-F]{4,}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+
+
 class SysfsSource:
     def __init__(self, root: Path = Path("/sys/class/drm"), tile: str = "tile0") -> None:
         self.root = Path(root)
@@ -221,6 +230,13 @@ class SysfsSource:
         self.card_of: dict[int, int] = {}
         self._static: dict[tuple[int, str], str | None] = {}
         self._attrs: dict[int, dict[str, str]] = {}
+        # (path, dev, ino) of each hwmon dir, and of the one its caches came from
+        self._hwmon_id: dict[int, tuple[str, int, int]] = {}
+        self._attr_ids: dict[int, tuple[str, int, int]] = {}
+        # display index -> PCI address, so a card survives cardN renumbering
+        self._home_bdf: dict[int, str] = {}
+        # display indices whose driver was reloaded since the Sampler last looked
+        self.reloaded: set[int] = set()
 
     # -- discovery -----------------------------------------------------
     def indices(self) -> list[int]:
@@ -258,11 +274,20 @@ class SysfsSource:
             table[f"temp{n}_emergency"] = f"{hw}/temp{n}_emergency"
             table[f"temp{n}_max"] = f"{hw}/temp{n}_max"
         self._attrs[card] = table
+        self._attr_ids[card] = self._hwmon_id[card]
         return table
+
+    @staticmethod
+    def _dir_id(path: Path) -> tuple[str, int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (str(path), st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
 
     def hwmon_dir(self, card: int) -> Path:
         cached = self._hwmon.get(card)
-        if cached is not None and cached.is_dir():
+        if cached is not None and self._dir_id(cached) == self._hwmon_id.get(card):
             return cached
         self._hwmon.pop(card, None)
         matches = sorted((self.root / f"card{card}" / "device" / "hwmon").glob("hwmon*"))
@@ -270,11 +295,53 @@ class SysfsSource:
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT),
                                     f"card{card} hwmon")
         hw = matches[0]
-        if not hw.is_dir():  # card removed since discovery
-            self._hwmon.pop(card, None)
+        ident = self._dir_id(hw)
+        if ident is None:  # card removed since discovery
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(hw))
         self._hwmon[card] = hw
+        self._hwmon_id[card] = ident
         return hw
+
+    def _forget(self, card: int) -> None:
+        """Drop everything cached from one incarnation of the driver."""
+        self._attrs.pop(card, None)
+        self._attr_ids.pop(card, None)
+        for key in [k for k in self._fds if k[0] == card]:
+            try:
+                os.close(self._fds.pop(key))
+            except OSError:
+                pass
+        for key in [k for k in self._static if k[0] == card]:
+            del self._static[key]
+
+    def _live_bdf(self, card: int) -> str:
+        return os.path.basename(os.path.realpath(self.root / f"card{card}" / "device"))
+
+    def _locate(self, index: int) -> int:
+        """Sysfs card currently backing `index`, following a renumbered cardN."""
+        card = self._card(index)
+        home = self._home_bdf.get(index)
+        try:
+            self.hwmon_dir(card)
+            if (home is None or (self._bdfs.get(card) == home
+                                 and self._attr_ids.get(card) == self._hwmon_id[card])
+                    or self._live_bdf(card) == home):
+                return card
+            missing = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), home)
+        except OSError as exc:
+            if home is None:
+                raise
+            missing = exc
+        for other in self.indices():
+            if other != card and self._live_bdf(other) == home:
+                self.hwmon_dir(other)
+                self._forget(other)
+                self._bdfs[other] = home
+                self._names[other] = self._resolve_name(other)
+                self.card_of[index] = other
+                self.reloaded.add(index)
+                return other
+        raise missing
 
     # -- retained-fd reads ---------------------------------------------
     def _read(self, card: int, key: str, path) -> str | None:
@@ -340,9 +407,23 @@ class SysfsSource:
     def sample(self, index: int, meters: CardMeters, t: float) -> GpuSample:
         card = self._card(index)   # display index -> sysfs card index
         try:
-            hw = self.hwmon_dir(card)
+            found = self._locate(index)
         except (FileNotFoundError, OSError) as exc:
+            if card in self._attrs and card not in (
+                    c for i, c in self.card_of.items() if i != index):
+                self._forget(card)
+            self.reloaded.add(index)
+            meters.__init__()
             return self._offline(index, meters, t, exc)
+        if found != card:
+            card = found
+            meters.__init__()
+        built_from = self._attr_ids.get(card)
+        if built_from is not None and built_from != self._hwmon_id[card]:
+            # driver reloaded between two ticks: every cached path is stale
+            self._forget(card)
+            self.reloaded.add(index)
+            meters.__init__()
 
         attrs = self._attr_table(card)
         energy = self._int(card, "energy1", attrs["energy1"])
@@ -398,7 +479,7 @@ class SysfsSource:
     def _offline(self, index: int, meters: CardMeters, t: float, exc: Exception) -> GpuSample:
         code = errno.errorcode.get(getattr(exc, "errno", None) or 0, type(exc).__name__)
         return GpuSample(
-            index=index, name=f"GPU{index}", bdf=self._bdf(index) or f"card{self._card(index)}", tile=0,
+            index=index, name=f"GPU{index}", bdf=self._home_bdf.get(index) or self._bdf(index) or f"card{self._card(index)}", tile=0,
             watts=None, pl1_watts=None, pl2_watts=None, util_pct=None, util_source="none",
             engine_pct={}, temps=(), clocks=Clocks(None, None, None, None, None, None),
             throttle_reasons=(), fan_rpm=None, vram_used_bytes=None, vram_total_bytes=None,
@@ -415,6 +496,9 @@ class SysfsSource:
         src = sysfs_index if sysfs_index is not None else display_index
         self.card_of[display_index] = src
         self._names[src] = self._resolve_name(src)
+        bdf = self._bdf(display_index)
+        if bdf and BDF_RE.fullmatch(bdf):
+            self._home_bdf[display_index] = bdf
 
     def _card(self, index: int) -> int:
         """Sysfs card index backing a display index (identity until reindexed)."""
@@ -534,18 +618,131 @@ def read_counters(fd: int) -> int | None:
     return struct.unpack("<Q", raw)[0]
 
 
+TRACE_ROOTS = (Path("/sys/kernel/tracing"), Path("/sys/kernel/debug/tracing"))
+PERF_IOC_ENABLE, PERF_IOC_DISABLE = 0x2400, 0x2401
+
+
+class ActivityTrace:
+    """Absolute engine counters from the xe:xe_guc_engine_activity tracepoint.
+
+    xe holds a GT forcewake and a runtime-PM reference for as long as an
+    engine perf event is open, which keeps an idle GPU out of C6. A perf
+    event only counts from the moment it is opened, so it cannot simply be
+    closed between samples. Opening one does make the driver emit its
+    cumulative counters on this tracepoint, so each sample opens the events
+    for well under a millisecond and reads the totals from here.
+    """
+
+    FIELDS = {"dev": 4, "name": 4, "active": 8, "total": 8, "quanta": 8}
+    PAGES = 8
+
+    def __init__(self, cpu: int, roots=TRACE_ROOTS) -> None:
+        for root in roots:
+            d = Path(root) / "events/xe/xe_guc_engine_activity"
+            trace_id, fmt = read_int(d / "id"), read_text(d / "format")
+            if trace_id is not None and fmt:
+                break
+        else:
+            raise OSError(errno.ENOENT, "xe_guc_engine_activity tracepoint unavailable")
+        self.offsets = self.parse_format(fmt)
+        attr = PerfAttr()
+        attr.type = 2                       # PERF_TYPE_TRACEPOINT
+        attr.size = ctypes.sizeof(PerfAttr)
+        attr.config = trace_id
+        attr.sample_period = 1
+        attr.sample_type = 1 << 10          # PERF_SAMPLE_RAW
+        attr.flags = 1                      # disabled until a sample is taken
+        attr.wakeup_events = 1
+        fd = _libc.syscall(PERF_EVENT_OPEN, ctypes.byref(attr), ctypes.c_long(-1),
+                           ctypes.c_long(cpu), ctypes.c_long(-1), ctypes.c_ulong(8))
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        self.fd: int | None = fd
+        self.page = mmap.PAGESIZE
+        self.size = self.page * self.PAGES
+        try:
+            self.ring = mmap.mmap(fd, self.page + self.size)
+        except (OSError, ValueError):
+            os.close(fd)
+            raise
+
+    @classmethod
+    def parse_format(cls, fmt: str) -> dict[str, int]:
+        offsets = {}
+        for name, off, size in re.findall(r"field:[^;]*?\b(\w+);\s*offset:(\d+);\s*size:(\d+);",
+                                          fmt):
+            if cls.FIELDS.get(name) == int(size):
+                offsets[name] = int(off)
+        if set(offsets) != set(cls.FIELDS):
+            raise OSError(errno.EPROTO, "unrecognised xe_guc_engine_activity format")
+        return offsets
+
+    @staticmethod
+    def decode(raw: bytes, offsets: dict[str, int]) -> tuple[str, str, int, int]:
+        def text(key):
+            loc = struct.unpack_from("=I", raw, offsets[key])[0]
+            return raw[loc & 0xFFFF:(loc & 0xFFFF) + (loc >> 16)].rstrip(b"\0").decode()
+        active, total, quanta = (struct.unpack_from("=Q", raw, offsets[k])[0]
+                                 for k in ("active", "total", "quanta"))
+        return text("dev"), text("name"), active + total, quanta
+
+    def start(self) -> None:
+        head = struct.unpack_from("=Q", self.ring, 1024)[0]
+        struct.pack_into("=Q", self.ring, 1032, head)     # discard stale records
+        fcntl.ioctl(self.fd, PERF_IOC_ENABLE, 0)
+
+    def stop(self) -> list[tuple[str, str, int, int]]:
+        fcntl.ioctl(self.fd, PERF_IOC_DISABLE, 0)
+        head, tail = struct.unpack_from("=QQ", self.ring, 1024)
+        begin = tail % self.size
+        length = min(head - tail, self.size)
+        data = self.ring[self.page + begin:self.page + min(begin + length, self.size)]
+        if len(data) < length:                             # wrapped
+            data += self.ring[self.page:self.page + length - len(data)]
+        struct.pack_into("=Q", self.ring, 1032, head)
+        out, pos = [], 0
+        while pos + 8 <= len(data):
+            kind, _, size = struct.unpack_from("=IHH", data, pos)
+            if size < 8:
+                break
+            if kind == 9:                                  # PERF_RECORD_SAMPLE
+                n = struct.unpack_from("=I", data, pos + 8)[0]
+                out.append(self.decode(data[pos + 12:pos + 12 + n], self.offsets))
+            pos += size
+        return out
+
+    def close(self) -> None:
+        if self.fd is not None:
+            self.ring.close()
+            os.close(self.fd)
+            self.fd = None
+
+
 class PmuSource:
-    """Per-engine utilization from the xe PMU; degrades to unavailable, never raises."""
+    """Per-engine utilization from the xe PMU; degrades to unavailable, never raises.
+
+    With `trace` (an ActivityTrace factory) the engine events are opened only
+    for the instant of each sample. Without it, or if it fails, they are held
+    open for the life of the source and `holds_awake` is True.
+    """
 
     def __init__(self, bdf: str, root: Path = Path("/sys/bus/event_source/devices"),
-                 opener=perf_event_open) -> None:
+                 opener=perf_event_open, trace=None) -> None:
         self.bdf = bdf
+        self._root, self._opener, self._trace_factory = root, opener, trace
         self._fds: list[int] = []
         self._engines: dict[str, tuple[int, int, RatioMeter]] = {}
+        self._trace = None
+        self._pmu_type = self._cpu = 0
         self._freq_fd: int | None = None
         self.available = False
         self.reason = "pmu-missing"
         self._init(root, opener)
+
+    @property
+    def holds_awake(self) -> bool:
+        return self.available and self._trace is None
 
     def _init(self, root: Path, opener) -> None:
         d = Path(root) / ("xe_" + self.bdf.replace(":", "_"))  # e.g. xe_0000_05_00.0
@@ -583,6 +780,56 @@ class PmuSource:
             return
         self.available = True
         self.reason = "ok"
+        self._pmu_type, self._cpu = pmu_type, cpu
+        if self._trace_factory is not None:
+            self._start_tracing()
+
+    def _start_tracing(self) -> None:
+        # per-VF counters share the tracepoint and cannot be told apart
+        if read_int(Path(f"/sys/bus/pci/devices/{self.bdf}/sriov_numvfs")):
+            return
+        try:
+            self._trace = self._trace_factory(self._cpu)
+        except (OSError, ValueError):
+            return
+        engines = self._engines
+        self._close_all()
+        self._engines = engines
+        if any(v is None for v in self._traced_counters().values()):
+            self._fall_back()
+
+    def _traced_counters(self) -> dict[str, tuple[int, int] | None]:
+        out: dict[str, tuple[int, int] | None] = {}
+        for name in self._engines:
+            out[name] = None
+            fds: list[int] = []
+            try:
+                self._trace.start()
+                try:
+                    for event in (0x02, 0x03):
+                        fds.append(self._opener(pmu_config(event, ENGINE_CLASS[name]),
+                                                self._pmu_type, self._cpu))
+                finally:
+                    records = self._trace.stop()
+                mine = [(a, q) for dev, eng, a, q in records
+                        if dev == self.bdf and eng.rstrip("0123456789") == name]
+                if mine:
+                    out[name] = mine[-1]
+            except (OSError, ValueError, struct.error):
+                pass
+            finally:
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        return out
+
+    def _fall_back(self) -> None:
+        self.close()
+        factory, self._trace_factory = self._trace_factory, None
+        self._init(self._root, self._opener)
+        self._trace_factory = factory
 
     def _close_all(self) -> None:
         for fd in self._fds:
@@ -595,13 +842,30 @@ class PmuSource:
 
     def sample(self, t: float) -> tuple[dict[str, float | None], int | None]:
         out: dict[str, float | None] = {}
+        if self._trace is not None:
+            counters = self._traced_counters()
+            if all(v is not None for v in counters.values()):
+                for name, (active, total) in counters.items():
+                    out[name] = self._engines[name][2].update(active, total, t)
+                return out, None
+            self._fall_back()
         for name, (active_fd, total_fd, meter) in self._engines.items():
             out[name] = meter.update(read_counters(active_fd), read_counters(total_fd), t)
         return out, None
 
     def close(self) -> None:
+        if self._trace is not None:
+            # the engine fds were already closed; their numbers may be reused
+            self._trace.close()
+            self._trace = None
         self._close_all()
         self.available = False
+
+    def reopen(self) -> None:
+        """Start over, e.g. after a driver reload replaced the PMU."""
+        self.close()
+        self.reason = "pmu-missing"
+        self._init(self._root, self._opener)
 
 
 def c6_util_pct(c6_idle_pct: float | None) -> float | None:
@@ -688,6 +952,10 @@ class FdinfoSource:
         self._meta: dict[int, tuple[str, str]] = {}
         self._meta_at: dict[int, int] = {}
         self._slots: list[tuple[int, int, str]] = []   # (pid, fd, client_id)
+        self._slot_pdev: dict[tuple[int, int, str], str] = {}
+        self._dead: set[tuple[int, int, str]] = set()
+        self._born: dict[str, float] = {}              # recently started pids
+        self._periodic = 0
         self._pids: frozenset[str] = frozenset()
         self._ticks = 0
         self._meters: dict[tuple[str, str, str], RatioMeter] = {}   # (pdev, client_id, engine)
@@ -699,35 +967,44 @@ class FdinfoSource:
         except OSError:
             return frozenset()
 
-    FULL_SWEEP_EVERY = 30       # rescans; a full /proc readlink sweep costs ~50 ms
+    FULL_SWEEP_EVERY = 30       # periodic rescans; a full /proc sweep costs ~20-50 ms
+    YOUNG_PID_S = 60.0          # new processes often open the GPU well after exec
 
-    def _rescan(self, pids_to_scan=None) -> None:
+    def _rescan(self, pids_to_scan=None, pids: frozenset[str] | None = None) -> None:
         """Rediscover DRM client slots; one client counted once across its fds.
 
-        Only pids seen since the last sweep are scanned; the full /proc sweep
-        runs every FULL_SWEEP_EVERY rescans to catch a client that attached to
-        an old pid.
+        `pids_to_scan=None` sweeps all of /proc. Otherwise only those pids are
+        scanned and the clients already known are kept.
         """
         self._sweeps += 1
-        full = pids_to_scan is None or self._sweeps % self.FULL_SWEEP_EVERY == 1
+        full = pids_to_scan is None
+        current = self._current_pids() if pids is None else pids
         seen: set[tuple[str, str]] = set()
-        slots: list[tuple[int, int, str]] = [] if full else list(self._slots)
-        scan_pids = (sorted(self._current_pids(), key=int) if full
-                     else sorted(pids_to_scan or (), key=int))
+        slots: list[tuple[int, int, str]] = []
+        pdevs: dict[tuple[int, int, str], str] = {}
+        if not full:
+            for slot in self._slots:
+                if slot in self._dead or str(slot[0]) not in current:
+                    continue
+                pdev = self._slot_pdev.get(slot, "")
+                seen.add((pdev, slot[2]))     # a forked child shares its parent's client
+                slots.append(slot)
+                pdevs[slot] = pdev
+        scan_pids = sorted(current if full else (set(pids_to_scan) & current), key=int)
         for pid in scan_pids:
-            fd_dir = self.proc_root / pid / "fd"
+            fd_dir = f"{self.proc_root}/{pid}/fd"
             try:
                 fds = os.listdir(fd_dir)
             except OSError:      # process gone, or not ours to read
                 continue
             for fd in fds:
                 try:
-                    target = os.readlink(fd_dir / fd)
+                    target = os.readlink(f"{fd_dir}/{fd}")
                 except OSError:
                     continue
                 if not target.startswith("/dev/dri/"):
                     continue
-                text = read_text(self.proc_root / pid / "fdinfo" / fd)
+                text = read_text(f"{self.proc_root}/{pid}/fdinfo/{fd}")
                 fields = parse_fdinfo(text) if text else None
                 if not fields:
                     continue
@@ -735,8 +1012,14 @@ class FdinfoSource:
                 if key in seen:
                     continue
                 seen.add(key)
-                slots.append((int(pid), int(fd), key[1]))
-        self._slots = slots
+                slot = (int(pid), int(fd), key[1])
+                slots.append(slot)
+                pdevs[slot] = key[0]
+        self._slots, self._slot_pdev, self._dead = slots, pdevs, set()
+        owners = {pid for pid, _, _ in slots}
+        for pid in [p for p in self._meta if p not in owners]:
+            del self._meta[pid]
+            self._meta_at.pop(pid, None)
         live = {self._slot_key(pid, fd, cid) for pid, fd, cid in slots}
         for key in [k for k in self._last_state if k not in live]:
             del self._last_state[key]      # process gone: stop reporting it
@@ -746,7 +1029,7 @@ class FdinfoSource:
         alive_clients = {(s.pdev, s.client_id) for s in self._last_state.values()}
         for key in [k for k in self._meters if (k[0], k[1]) not in alive_clients]:
             del self._meters[key]
-        self._pids = self._current_pids()
+        self._pids = current
 
     # -- sampling ------------------------------------------------------
     def _read_client(self, pid: int, fd: int, client_id: str) -> ClientState | None:
@@ -774,11 +1057,26 @@ class FdinfoSource:
             self._last_pids = tuple(sorted(self._current_pids()))
         pids = frozenset(self._last_pids or ())
         new_pids = pids - self._pids
-        due = self._last_rescan is None or t - self._last_rescan >= self.rescan_min_interval
-        rescan = (not self._slots
-                  or (due and (bool(new_pids) or self._ticks % self.rescan_every == 1)))
+        first = self._last_rescan is None
+        due = first or t - self._last_rescan >= self.rescan_min_interval
+        periodic = self._ticks % self.rescan_every == 1
+        rescan = due and (first or bool(new_pids) or periodic)
         if rescan:
-            self._rescan(None if due and self._ticks % self.rescan_every != 1 else new_pids)
+            if not first:
+                self._born.update((p, t) for p in new_pids)
+            self._born = {p: b for p, b in self._born.items()
+                          if p in pids and t - b < self.YOUNG_PID_S}
+            if periodic and not first:
+                self._periodic += 1
+            if first or self._periodic >= self.FULL_SWEEP_EVERY:
+                self._periodic = 0
+                self._rescan(None, pids)
+            else:
+                wanted = set(new_pids) | {str(pid) for pid, _, _ in self._dead}
+                if periodic:
+                    # catch late attachers and clients that moved to another fd
+                    wanted |= set(self._born) | {str(pid) for pid, _, _ in self._slots}
+                self._rescan(wanted, pids)
             self._last_rescan = t
 
         slots = self._slots
@@ -796,7 +1094,9 @@ class FdinfoSource:
             fresh = self._read_client(pid, fd, cid)
             if fresh is None:
                 self._last_state.pop(key, None)          # fd closed: process gone
+                self._dead.add((pid, fd, cid))
             else:
+                self._dead.discard((pid, fd, cid))
                 self._last_state[key] = fresh
         clients = [self._last_state[self._slot_key(pid, fd, cid)]
                    for pid, fd, cid in slots
@@ -884,14 +1184,29 @@ class ThresholdWatcher:
         self.hysteresis_c = hysteresis_c
         self._state: dict[tuple[str, str], str] = {}
 
+    RANK = {"normal": 0, "crit": 1, "emergency": 2}
+
     def _level(self, temp: Temp) -> str:
-        if temp.celsius is None or temp.crit is None:
+        if temp.celsius is None:
             return "normal"
         if temp.emergency is not None and temp.celsius >= temp.emergency:
             return "emergency"
-        if temp.celsius >= temp.crit:
+        if temp.crit is not None and temp.celsius >= temp.crit:
             return "crit"
         return "normal"
+
+    def _next(self, prev: str, temp: Temp) -> str:
+        """Escalate at once; step down only below each limit's hysteresis band."""
+        raw = self._level(temp)
+        if self.RANK[raw] >= self.RANK[prev]:
+            return raw
+        level = prev
+        while self.RANK[level] > self.RANK[raw]:
+            limit = self._limit_for(temp, level)
+            if limit is None or temp.celsius >= limit - self.hysteresis_c:
+                break
+            level = "crit" if level == "emergency" and temp.crit is not None else "normal"
+        return level
 
     def evaluate(self, snap: Snapshot) -> list[Event]:
         events: list[Event] = []
@@ -899,26 +1214,25 @@ class ThresholdWatcher:
             card = f"GPU{gpu.index}"
             for temp in gpu.temps:
                 key = (card, temp.label)
-                raw = self._level(temp)
+                if temp.celsius is None:
+                    continue      # an unreadable sensor has not recovered
                 prev = self._state.get(key, "normal")
-                if raw == "normal" and prev != "normal":
-                    # recovery only clears the hysteresis band below the limit we
-                    # tripped, so a value that dips just under crit does not flap
-                    limit = self._limit_for(gpu, temp, prev)
-                    if limit is not None and temp.celsius is not None \
-                            and temp.celsius >= limit - self.hysteresis_c:
-                        continue
-                if raw == prev:
+                new = self._next(prev, temp)
+                if new == prev:
                     continue
-                self._state[key] = raw
-                limit = self._limit_for(gpu, temp, raw) or 0.0
-                value = temp.celsius if temp.celsius is not None else 0.0
-                level = "recovery" if raw == "normal" else raw
-                events.append(Event(snap.wall, card, temp.label, level, value, limit))
+                self._state[key] = new
+                if new == "normal":
+                    # the lowest limit this sensor has
+                    limit = temp.crit if temp.crit is not None else temp.emergency
+                else:
+                    limit = self._limit_for(temp, new)
+                level = "recovery" if new == "normal" else new
+                events.append(Event(snap.wall, card, temp.label, level, temp.celsius,
+                                    limit or 0.0))
         return events
 
     @staticmethod
-    def _limit_for(gpu: GpuSample, temp: Temp, level: str) -> float | None:
+    def _limit_for(temp: Temp, level: str) -> float | None:
         """The limit a given level refers to: crit -> _crit, emergency -> _emergency."""
         if level == "emergency":
             return temp.emergency
@@ -945,9 +1259,49 @@ class ThresholdWatcher:
         return None
 
 
+@dataclass(frozen=True)
+class StateDir:
+    """Where xpu-top keeps its files, and whose identity writes them."""
+    path: Path
+    uid: int | None = None      # set when running as root on behalf of a user
+    gid: int | None = None
+
+    @contextlib.contextmanager
+    def acting(self):
+        """Write as the invoking user: files stay theirs and root never
+        follows a symlink planted in their home."""
+        if self.uid is None:
+            yield
+            return
+        groups, gid = os.getgroups(), os.getegid()
+        try:
+            os.setgroups([self.gid])
+            os.setegid(self.gid)
+            os.seteuid(self.uid)
+            yield
+        finally:
+            os.seteuid(0)
+            os.setegid(gid)
+            os.setgroups(groups)
+
+
+def default_state_dir() -> StateDir:
+    """~/.local/state/xpu-top of the invoking user, also under sudo."""
+    rel = ".local/state/xpu-top"
+    sudo_uid = os.environ.get("SUDO_UID", "")
+    if os.geteuid() == 0 and sudo_uid.isdigit() and int(sudo_uid) != 0:
+        try:
+            user = pwd.getpwuid(int(sudo_uid))
+            return StateDir(Path(user.pw_dir) / rel, user.pw_uid, user.pw_gid)
+        except KeyError:
+            pass
+    return StateDir(Path.home() / rel)
+
+
 class EventLog:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, state: StateDir | None = None) -> None:
         self.path = Path(path)
+        self.state = state or StateDir(self.path.parent)
         self.writable = True
 
     def write(self, events) -> None:
@@ -959,9 +1313,10 @@ class EventLog:
                            "level": event.level, "value": event.value,
                            "limit": event.limit})
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.path, "a") as f:
-                f.write(line + "\n")
+            with self.state.acting():
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.path, "a") as f:
+                    f.write(line + "\n")
         except OSError as exc:
             if self.writable:   # warn once, never spam a broken log path
                 logger.warning("event log %s unwritable: %s", self.path, exc)
@@ -1122,6 +1477,11 @@ class History:
                 pw.append(gpu.watts)
             if gpu.util_pct is not None:
                 ut.append(gpu.util_pct)
+        self.update_peaks(snap)
+
+    def update_peaks(self, snap: Snapshot) -> None:
+        for gpu in snap.gpus:
+            card = f"GPU{gpu.index}"
             if gpu.fan_rpm is not None:
                 self.peaks[(card, "fan")] = max(self.peaks.get((card, "fan"), -1), gpu.fan_rpm)
             for temp in gpu.temps:
@@ -1380,7 +1740,14 @@ class Sampler:
         self._clients: tuple[ClientState, ...] = ()
         self.ticks = 0
         self.full_refresh = full_refresh
+        self._prime_ticks = 0
         self.sparkline = False
+
+    def prime(self) -> Snapshot:
+        """Take the delta baseline for a live mode. This tick and the next read
+        every client, so the first frames carry complete VRAM and shares."""
+        self._prime_ticks = 2
+        return self.tick()
 
     def tick(self) -> Snapshot:
         t = time.monotonic()
@@ -1388,8 +1755,9 @@ class Sampler:
         degraded: list[str] = []
         pdev_cards = {bdf: f"GPU{i}" for i, bdf in self.cards.items()}
 
-        scan = self.fdinfo.scan(t, pdev_cards, self._clients,
-                                full_refresh=self.full_refresh)
+        full = self.full_refresh or self._prime_ticks > 0
+        self._prime_ticks = max(0, self._prime_ticks - 1)
+        scan = self.fdinfo.scan(t, pdev_cards, self._clients, full_refresh=full)
         self._clients = scan.clients
 
         gpus = []
@@ -1397,6 +1765,10 @@ class Sampler:
             meters = self._meters.setdefault(index, CardMeters())
             gpu = self.sysfs.sample(index, meters, t)
             pmu = self.pmu.get(index)
+            if gpu.online and index in self.sysfs.reloaded:
+                self.sysfs.reloaded.discard(index)
+                if hasattr(pmu, "reopen"):
+                    pmu.reopen()
             engine_pct: dict[str, float | None] = {}
             util, util_source = None, "none"
             if gpu.online:
@@ -1497,6 +1869,14 @@ def resolve_gpu_names(indices, runner=subprocess.run) -> dict:
     return {i: names[i] for i in indices if i in names}
 
 
+def _prime(sampler) -> Snapshot:
+    return getattr(sampler, "prime", sampler.tick)()
+
+
+def _interrupt(signum, frame) -> None:
+    raise KeyboardInterrupt
+
+
 class WatchRenderer:
     """Streaming mode: safe in pipes, small panes and CI logs."""
 
@@ -1517,29 +1897,44 @@ class WatchRenderer:
         self.blocks = 0
 
     def run(self) -> int:
-        self.sampler.tick()   # establish the delta baseline before the first block
-        while self.max_blocks is None or self.blocks < self.max_blocks:
-            snap = self.sampler.tick()
-            width = shutil.get_terminal_size((100, 24)).columns
-            self.out.write("\x1b[2J\x1b[H" if self.out.isatty() else "")
-            self.out.write(render_once(snap, self.sampler.history, None, width, self.style,
-                                       sticky=self.sampler.watcher.sticky(),
-                                       show_spark=getattr(self.sampler, 'sparkline', True),
-                                       show_processes=self.show_processes))
-            self.out.write("\n\n")
-            self.out.flush()
-            self.blocks += 1
-            if self.max_blocks is None:
-                time.sleep(self.interval)
-        self.sampler.tick()
+        try:
+            # establish the delta baseline, then let a real interval pass
+            _prime(self.sampler)
+            time.sleep(self.interval)
+            while self.max_blocks is None or self.blocks < self.max_blocks:
+                snap = self.sampler.tick()
+                width = shutil.get_terminal_size((100, 24)).columns
+                self.out.write("\x1b[2J\x1b[H" if self.out.isatty() else "")
+                self.out.write(render_once(snap, self.sampler.history, None, width, self.style,
+                                           sticky=self.sampler.watcher.sticky(),
+                                           show_spark=getattr(self.sampler, 'sparkline', True),
+                                           show_processes=self.show_processes))
+                self.out.write("\n\n")
+                self.out.flush()
+                self.blocks += 1
+                if self.max_blocks is None:
+                    time.sleep(self.interval)
+            self.sampler.tick()
+        except KeyboardInterrupt:      # Ctrl-C / SIGTERM is how watch mode ends
+            pass
+        except BrokenPipeError:        # e.g. piped into head
+            if self.out is sys.stdout:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return exit_code_for(self.sampler.watcher)
 
 
 SORT_KEYS = ("index", "power", "util", "temp", "share")
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's default status 2 would read as a critical temperature
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
+
+
 def parse_args(argv=None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(
+    p = _Parser(
         prog="xpu-top", description="htop-like live monitor for Intel Arc GPUs")
     p.add_argument("--watch", action="store_true", help="streaming mode instead of the TUI")
     p.add_argument("--once", action="store_true", help="one snapshot, then exit")
@@ -1574,10 +1969,11 @@ def parse_args(argv=None) -> argparse.Namespace:
 def build_sampler_from_args(args: argparse.Namespace) -> Sampler:
     sysfs = SysfsSource(root=Path(args.sysfs_root))
     indices = sysfs.indices()
+    # stable numbering by PCI order, like xpu-smi; cardN order may differ.
+    # Everything handed to the Sampler is keyed by that display position.
+    positions = list(range(len(indices)))
     smi = shared_smi_runner()      # one xpu-smi spawn, shared by both parsers
-    names = resolve_gpu_names(indices, runner=smi)
-    sysfs.names = names
-    # stable numbering by PCI order, like xpu-smi; cardN order may differ
+    sysfs.names = resolve_gpu_names(positions, runner=smi)
     pairs = sorted((sysfs._bdf(i) or "", i) for i in indices)
     cards = {}
     pmu = {}
@@ -1586,10 +1982,10 @@ def build_sampler_from_args(args: argparse.Namespace) -> Sampler:
         sysfs.reindex(position, index)
         if bdf:
             try:
-                pmu[index] = PmuSource(bdf, root=Path(args.pmu_root))
+                pmu[position] = PmuSource(bdf, root=Path(args.pmu_root), trace=ActivityTrace)
             except Exception:      # never let the PMU break the sampler
-                pmu[index] = None
-    totals = resolve_vram_totals(indices, runner=smi)
+                pmu[position] = None
+    totals = resolve_vram_totals(positions, runner=smi)
     sampler = Sampler(sysfs=sysfs, fdinfo=FdinfoSource(proc_root=Path(args.proc_root)),
                       pmu={k: v for k, v in pmu.items() if v is not None},
                       vram_total=totals, interval=args.interval, cards=cards)
@@ -1605,6 +2001,12 @@ def main(argv=None) -> int:
                         format="%(asctime)s %(levelname)s %(message)s")
     if args.install:
         return install_symlink()
+    if not 0.2 <= args.interval <= 10.0:
+        print("--interval must be between 0.2 and 10 seconds", file=sys.stderr)
+        return 1
+    if args.history < 1:
+        print("--history must be at least 1", file=sys.stderr)
+        return 1
     argv = list(argv if argv is not None else sys.argv[1:])
     asked_for_all = "--all-procs" in argv
     if (args.all_procs and not os.environ.get("XPU_TOP_REEXEC")
@@ -1619,12 +2021,6 @@ def main(argv=None) -> int:
             # without passwordless sudo would otherwise warn on every single run
             print("--all-procs: could not re-exec via sudo -n; showing only your own "
                   "processes (degraded)", file=sys.stderr)
-    if not 0.2 <= args.interval <= 10.0:
-        print("--interval must be between 0.2 and 10 seconds", file=sys.stderr)
-        return 1
-    if args.history < 1:
-        print("--history must be at least 1", file=sys.stderr)
-        return 1
     if args.selftest:
         return run_selftest(build_sampler_from_args(args), ticks=60,
                             interval=args.interval)
@@ -1637,9 +2033,8 @@ def main(argv=None) -> int:
 
     style = Style(color=not args.no_color and sys.stdout.isatty(),
                   ascii_only=args.ascii)
-    log_path = Path(args.log) if args.log else \
-        Path.home() / ".local/state/xpu-top/events.log"
-    log = EventLog(log_path)
+    state = default_state_dir()
+    log = EventLog(Path(args.log)) if args.log else EventLog(state.path / "events.log", state)
     sampler.event_log = log            # crossings reach the JSONL in every mode
 
     if args.json or args.csv or args.once:
@@ -1662,10 +2057,20 @@ def main(argv=None) -> int:
 
     tty_ok = sys.stdout.isatty() and os.environ.get("TERM", "") not in ("", "dumb")
     want_tui = not args.watch and tty_ok and not args.ascii
-    if args.watch or not tty_ok or args.ascii or not want_tui:
-        return WatchRenderer(sampler, style, log, show_processes=args.show_processes).run()
-    return TuiRenderer(sampler, style, args.interval, args.sort,
-                       show_processes=args.show_processes).run()
+    previous = signal.signal(signal.SIGTERM, _interrupt)
+    try:
+        interval = args.interval
+        if want_tui:
+            tui = TuiRenderer(sampler, style, args.interval, args.sort,
+                              show_processes=args.show_processes, state_dir=state)
+            code = tui.run()
+            if not tui.to_watch:
+                return code
+            interval = tui.state.interval
+        return WatchRenderer(sampler, style, log, interval=interval,
+                             show_processes=args.show_processes).run()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 class TuiState:
@@ -1774,8 +2179,13 @@ CURSOR_DOWN = "\x1b[B"
 class TuiRenderer:
     def __init__(self, sampler: Sampler, style: Style, interval: float = 1.0,
                  sort_key: str = "index", out=None, inp=None,
-                 max_frames: int | None = None, show_processes: bool = False) -> None:
+                 max_frames: int | None = None, show_processes: bool = False,
+                 state_dir: StateDir | None = None) -> None:
         self.sampler = sampler
+        self.state_dir = state_dir
+        self.to_watch = False
+        self.notice = ""
+        self._notice_until = 0.0
         self.style = style
         self._base_style = style    # theme 0 renders with this; T toggles away from it
         self.state = TuiState(interval)
@@ -1862,48 +2272,77 @@ class TuiRenderer:
         action = handle_key(self._read_key(), self.state)
         if action == "reset":
             self.sampler.history.reset_peaks()
+            if self.last_snapshot is not None:
+                self.sampler.history.update_peaks(self.last_snapshot)
         elif action == "json" and self.last_snapshot is not None:
-            print(to_json(self.last_snapshot,
-                          sticky=self.sampler.watcher.sticky(),
-                          include_procs=self.show_processes), file=sys.stderr)
+            self.notice = self._dump_json(self.last_snapshot)
+            self._notice_until = time.monotonic() + 5.0
+            self.state.dirty = True
         return action or None
+
+    def _dump_json(self, snap: Snapshot) -> str:
+        """Save a snapshot to a file: anything printed here dies with the alt screen."""
+        state = self.state_dir or default_state_dir()
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        path = state.path / f"snapshot-{stamp}.json"
+        text = to_json(snap, sticky=self.sampler.watcher.sticky(),
+                       include_procs=self.show_processes)
+        try:
+            with state.acting():
+                state.path.mkdir(parents=True, exist_ok=True)
+                path.write_text(text + "\n")
+        except OSError as exc:
+            return f"could not save JSON: {exc}"
+        return f"saved {path}"
 
     # -- frame loop ----------------------------------------------------
     def _sorted_gpus(self, snap: Snapshot) -> tuple:
         return sort_gpus(snap.gpus, self.state.sort_key, snap.procs, self.state.pinned)
 
+    def _leaving(self, action: str | None) -> bool:
+        if action == "watch":
+            self.to_watch = True
+        return action in ("quit", "watch")
+
     def run(self) -> int:
         self._enter()
         try:
-            self.last_snapshot = self.sampler.tick()  # baseline; a frame must
-                                                      # exist even if 'p' lands first
+            # The baseline is drawn as-is (rates unknown). Sampling then follows
+            # a fixed cadence: keys and resizes only redraw, because a delta
+            # over a few milliseconds is noise.
+            self.last_snapshot = _prime(self.sampler)
+            last_tick = time.monotonic()
             while self.max_frames is None or self.frames < self.max_frames:
-                if not self.state.paused:
-                    snap = self.sampler.tick()
-                    self.last_snapshot = snap
+                now = time.monotonic()
+                if not self.state.paused and now >= last_tick + self.state.interval:
+                    self.last_snapshot = self.sampler.tick()
+                    last_tick = time.monotonic()
+                    self.state.dirty = True
+                if self.notice and now >= self._notice_until:
+                    self.notice = ""
                     self.state.dirty = True
                 if self.state.dirty:
-                    target = snap if not self.state.paused else self.last_snapshot
-                    if target is not None:
-                        self._draw(target)
-                        self.state.dirty = False
-                        self.frames += 1
-                if self._pump_key() in ("quit", "watch"):
+                    self._draw(self.last_snapshot)
+                    self.state.dirty = False
+                    self.frames += 1
+                if self._leaving(self._pump_key()):
                     break
-                # Sleep in small slices so a keystroke is noticed quickly.
-                # The sleep is unconditional: a paused dashboard that spins
-                # burns a core, which is the one thing this monitor may not do.
-                deadline = time.monotonic() + (0.05 if self.state.paused
-                                                else self.state.interval)
-                while time.monotonic() < deadline:
-                    if self.state.dirty:
-                        break          # a redraw is due: let the outer loop draw
-                    action = self._pump_key()
-                    if action in ("quit", "watch"):
+                # Sleep in small slices so a keystroke is noticed quickly, and
+                # always sleep while paused so an idle dashboard costs nothing.
+                while not self.state.dirty:
+                    if self._leaving(self._pump_key()):
                         return self._finish()
-                    if action is not None and not self.state.paused:
-                        break          # react to the key now; redraw next tick
-                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                    if self.state.dirty:
+                        break
+                    now = time.monotonic()
+                    wait = 0.05
+                    if not self.state.paused:
+                        wait = min(wait, last_tick + self.state.interval - now)
+                    if wait <= 0 or (self.notice and now >= self._notice_until):
+                        break
+                    time.sleep(wait)
+        except KeyboardInterrupt:
+            self.to_watch = False
         except BaseException:
             self._restore()
             raise
@@ -1927,6 +2366,8 @@ class TuiRenderer:
                             show_spark=getattr(self.sampler, 'sparkline', True),
                             sort_key=self.state.sort_key,
                             show_processes=self.show_processes).splitlines()
+        if self.notice:
+            lines.insert(len(lines) - 1, self.style.paint(self.notice, COLORS["cyan"]))
         if self._last_width is not None and width != self._last_width:
             # The previous frame was laid out for a different width; its rows
             # now wrap/clip differently and per-row erases cannot undo that,
@@ -1982,10 +2423,16 @@ def _energy_total(sampler: Sampler) -> int:
 def run_selftest(sampler: Sampler, ticks: int = 60, interval: float = 0.2) -> int:
     cost = SelfCost()
 
-    # baseline window with the sampler idle: what the card burns anyway
+    # baseline window with the sampler idle and no PMU event open (an open
+    # engine event keeps the GPU awake): what the card burns anyway
+    held = [p for p in sampler.pmu.values() if p.available and hasattr(p, "reopen")]
+    for p in held:
+        p.close()
     off_start, off_t0 = _energy_total(sampler), time.monotonic()
     time.sleep(min(interval, 0.2) * 5)
     off_watts = (_energy_total(sampler) - off_start) / 1e6 / (time.monotonic() - off_t0)
+    for p in held:
+        p.reopen()
 
     on_start, on_t0 = _energy_total(sampler), time.monotonic()
     for _ in range(ticks):
@@ -2002,7 +2449,10 @@ def run_selftest(sampler: Sampler, ticks: int = 60, interval: float = 0.2) -> in
     print(f"  RSS              {info.rss_kib / 1024:.1f} MiB "
           f"(budget {BUDGET_RSS_KIB / 1024:.0f} MiB)", file=sys.stderr)
     for index, pmu in sorted(sampler.pmu.items()):
-        print(f"GPU{index} pmu: {'ok' if pmu.available else pmu.reason}", file=sys.stderr)
+        status = 'ok' if pmu.available else pmu.reason
+        if getattr(pmu, "holds_awake", False):
+            status += " (counters held open: keeps the GPU out of C6 idle)"
+        print(f"GPU{index} pmu: {status}", file=sys.stderr)
     if not sampler.pmu:
         print("  sources          no PMU available", file=sys.stderr)
     print(f"  degraded         {', '.join(sampler.tick().degraded) or 'none'}", file=sys.stderr)
@@ -2018,39 +2468,41 @@ def run_selftest(sampler: Sampler, ticks: int = 60, interval: float = 0.2) -> in
 
 
 def _sudo_can_run(env) -> bool:
-    """True when `sudo -n` will really run a command instead of refusing."""
+    """True when `sudo -n` will really run this interpreter instead of refusing."""
     try:
-        return subprocess.run(["sudo", "-n", "true"], env=env,
-                              stdout=subprocess.DEVNULL,
+        return subprocess.run(["sudo", "-n", sys.executable, "-I", "-S", "-c", ""], env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL).returncode == 0
     except OSError:
         return False
 
 
 def _reexec_as_root(argv) -> int | None:
-    """Re-run this program as root so every process is visible.
+    """Replace this process with a root copy so every process is visible.
 
-    Returns the child's exit code when it ran - 0, 2 and 3 all mean the child
-    produced the output, and 2/3 are threshold verdicts, not failures - or
-    None when the re-exec could not happen (no sudo, sudo -n refused).
+    Whether sudo works is settled up front and the process is then replaced,
+    so however the root copy ends - a verdict, Ctrl-C, SIGTERM, a crash - its
+    status reaches the caller and no second, unprivileged monitor starts.
+    Only returns (None) when the re-exec could not happen.
     """
-    if shutil.which("sudo") is None:
+    sudo = shutil.which("sudo")
+    if sudo is None:
         return None
     env = {**os.environ, "XPU_TOP_REEXEC": "1"}
-    try:
-        proc = subprocess.run(
-            ["sudo", "-n", sys.executable, str(Path(__file__).resolve()), *argv],
-            env=env)
-    except OSError:
+    if not _sudo_can_run(env):
         return None
-    if proc.returncode in (0, 2, 3):
-        return proc.returncode
-    if proc.returncode == 1 and _sudo_can_run(env):
-        # 1 is ambiguous: sudo refusing, or the child's own verdict (no Intel
-        # GPU, bad --interval). Probe so a real child exit is not mistaken for
-        # a refusal, which would run a second unprivileged copy and print twice.
-        return 1
-    return None                    # sudo -n refused, or the child died oddly
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Python ignores these two; hand sudo the defaults back
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    try:
+        os.execve(sudo, ["sudo", "-n", sys.executable, str(Path(__file__).resolve()), *argv],
+                  env)
+    except OSError:
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    return None
 
 
 def install_symlink(link: Path = Path.home() / ".local/bin/xpu-top",

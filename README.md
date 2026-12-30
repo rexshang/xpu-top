@@ -60,7 +60,10 @@ sudo -n python3 ./xpu-top --processes
 | `1` / `2` / `0` | pin a card / unpin |
 | `r` | reset peak-hold markers |
 | `w` | drop to watch mode |
-| `j` | dump the last snapshot as JSON |
+| `j` | save the last snapshot as `~/.local/state/xpu-top/snapshot-*.json` |
+
+Keys and resizes redraw immediately but never take an extra sample. The first
+frame shows `—` for rates until one interval has passed.
 
 ### Card order
 
@@ -86,7 +89,8 @@ idle card still outranks a silent sensor. `--sort KEY` sets it at startup
 `--version` `--help`
 
 Exit codes: `0` ok · `1` no Intel GPU / bad invocation · `2` a sensor at or above
-its `_crit` · `3` a sensor at or above `_emergency`.
+its `_crit` · `3` a sensor at or above `_emergency`. Stopping the TUI or `--watch`
+with `q`, Ctrl-C or SIGTERM exits with the verdict at that moment.
 
 ## Reading the display
 
@@ -124,8 +128,12 @@ refresh lands, `vram` equals the hottest channel.
 
 Crossings are appended to `~/.local/state/xpu-top/events.log` as JSONL
 (`wall`, `card`, `sensor`, `level`, `value`, `limit`), a sticky banner holds the
-condition until it recovers, and recovery uses a 5 °C hysteresis band so a value
-sitting on the limit does not flap the log.
+condition until it recovers, and every step down (emergency → crit → normal)
+uses a 5 °C hysteresis band so a value sitting on a limit does not flap the log.
+A sensor that becomes unreadable keeps its current level.
+
+Under `sudo` the default log still goes to the invoking user's home and is
+written as that user. An explicit `--log PATH` is written as root.
 
 ## Cost
 
@@ -147,8 +155,15 @@ sampling (also used for VRAM) is refreshed round-robin — because a single xe `
 driver-side per-client accounting. See `notes/hardware-facts.md` for the measured
 per-operation costs.
 
-There is no GPU cost at all: the sampling loop never opens a `/dev/dri` node and
-never calls Level Zero or sysman. `xpu-smi` runs once at startup for the VRAM total.
+The sampling loop never opens a `/dev/dri` node and never calls Level Zero or
+sysman. `xpu-smi` runs once at startup for the VRAM total.
+
+The xe driver keeps the GPU out of C6 idle for as long as a PMU engine counter
+is open. xpu-top therefore opens the counters only for the instant of each
+sample and reads the driver's cumulative totals from the
+`xe:xe_guc_engine_activity` tracepoint. If that tracepoint is unavailable (no
+tracefs access, or SR-IOV VFs enabled), the counters stay open and `--selftest`
+says so.
 
 ## Tests
 

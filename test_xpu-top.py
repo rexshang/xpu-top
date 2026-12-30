@@ -336,7 +336,7 @@ class TestPmuSource(unittest.TestCase):
         self.assertEqual(s.reason, "pmu(EPERM)")
 
     def test_enoent_engine_is_skipped_others_survive(self):
-        s = self._src(FakeOpener(skip_classes=(4,)))
+        s = self._src(FakeOpener(skip_classes=(1,)))
         self.assertTrue(s.available)
         engine_pct, _ = s.sample(10.0)
         engine_pct, _ = s.sample(11.0)
@@ -361,6 +361,10 @@ class TestPmuSource(unittest.TestCase):
         s = xpu_top.PmuSource("0000:99:00.0", root=self.root, opener=FakeOpener())
         self.assertFalse(s.available)
         self.assertEqual(s.reason, "pmu-missing")
+
+    def test_engine_classes_follow_the_uapi(self):
+        # include/uapi/drm/xe_drm.h: RENDER=0, COPY=1, COMPUTE=4
+        self.assertEqual(xpu_top.ENGINE_CLASS, {"rcs": 0, "bcs": 1, "ccs": 4})
 
     def test_pmu_config_layout(self):
         self.assertEqual(xpu_top.pmu_config(0x02, 1, 0), 0x02 | (1 << 20))
@@ -1404,36 +1408,41 @@ class TestMain(unittest.TestCase):
 
 
 class TestReexecRoot(unittest.TestCase):
-    def test_child_threshold_verdict_propagates_instead_of_looking_like_failure(self):
-        # regression: returncode==0 was the only success, so a root child
-        # that correctly exited 2 (sensor over crit) triggered the
-        # "could not re-exec" fallback and a second, unprivileged run
-        import unittest.mock
+    def _reexec(self, probe_code):
+        import unittest.mock, signal
+        calls = []
         def fake_run(cmd, **kw):
-            return type("R", (), {"returncode": 2})()
+            calls.append(cmd)
+            return type("R", (), {"returncode": probe_code})()
+        execs = []
+        def fake_exec(path, cmd, env):
+            execs.append(cmd)
+            raise SystemExit(130)       # a real exec never returns
+        self.addCleanup(signal.signal, signal.SIGPIPE, signal.getsignal(signal.SIGPIPE))
+        self.addCleanup(signal.signal, signal.SIGXFSZ, signal.getsignal(signal.SIGXFSZ))
         with unittest.mock.patch.object(xpu_top.shutil, "which", lambda _: "/usr/bin/sudo"), \
-             unittest.mock.patch.object(xpu_top.subprocess, "run", fake_run):
-            self.assertEqual(xpu_top._reexec_as_root(["--once"]), 2)
+             unittest.mock.patch.object(xpu_top.subprocess, "run", fake_run), \
+             unittest.mock.patch.object(xpu_top.os, "execve", fake_exec):
+            try:
+                result = xpu_top._reexec_as_root(["--once"])
+            except SystemExit as exc:
+                result = exc.code
+        return result, calls, execs
+
+    def test_root_copy_replaces_this_process(self):
+        # regression: Ctrl-C in the root copy looked like a sudo refusal and
+        # started a second, unprivileged monitor. Replacing the process leaves
+        # nothing behind to fall back to.
+        result, calls, execs = self._reexec(0)
+        self.assertEqual(result, 130)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(execs[0][:3], ["sudo", "-n", sys.executable])
+        self.assertEqual(execs[0][-1], "--once")
 
     def test_sudo_refusal_returns_none(self):
-        import unittest.mock
-        def fake_run(cmd, **kw):
-            return type("R", (), {"returncode": 1})()
-        with unittest.mock.patch.object(xpu_top.shutil, "which", lambda _: "/usr/bin/sudo"), \
-             unittest.mock.patch.object(xpu_top.subprocess, "run", fake_run):
-            self.assertIsNone(xpu_top._reexec_as_root(["--once"]))
-
-    def test_child_exit_one_is_not_mistaken_for_a_sudo_refusal(self):
-        # regression: with all-procs on by default, a child exiting 1 (no Intel
-        # GPU) looked identical to `sudo -n` refusing, so the parent ran a
-        # second unprivileged copy and every error printed twice
-        import unittest.mock
-        codes = iter([1, 0])                    # the re-exec, then the probe
-        def fake_run(cmd, **kw):
-            return type("R", (), {"returncode": next(codes)})()
-        with unittest.mock.patch.object(xpu_top.shutil, "which", lambda _: "/usr/bin/sudo"), \
-             unittest.mock.patch.object(xpu_top.subprocess, "run", fake_run):
-            self.assertEqual(xpu_top._reexec_as_root(["--once"]), 1)
+        result, _, execs = self._reexec(1)
+        self.assertIsNone(result)
+        self.assertEqual(execs, [])
 
     def _as_unprivileged(self):
         """Pretend we are a non-root user with no re-exec already in flight."""
@@ -1446,25 +1455,27 @@ class TestReexecRoot(unittest.TestCase):
 
     def test_reexec_is_attempted_by_default_and_skipped_with_no_all_procs(self):
         import unittest.mock
-        for argv, tried in ((["--interval", "99"], True),
-                            (["--no-all-procs", "--interval", "99"], False)):
+        for argv, tried in (([], True), (["--no-all-procs"], False)):
             with self.subTest(argv=argv):
                 mock = unittest.mock.Mock(return_value=None)
                 with unittest.mock.patch.object(xpu_top, "_reexec_as_root", mock), \
+                     unittest.mock.patch.object(xpu_top, "build_sampler_from_args",
+                                                lambda a: FakeSampler([])), \
+                     unittest.mock.patch.object(xpu_top.sys, "stderr", io.StringIO()), \
                      self._as_unprivileged():
-                    # 99s is rejected right after the reexec block, so no sampler
-                    # is built and nothing real is spawned
+                    # the cardless sampler ends main right after the reexec block
                     self.assertEqual(xpu_top.main(argv), 1)
                 self.assertEqual(mock.call_count, 1 if tried else 0)
 
     def test_degraded_warning_is_silent_unless_all_procs_was_asked_for(self):
         import unittest.mock, contextlib
-        for argv, warned in ((["--all-procs", "--interval", "99"], True),
-                             (["--interval", "99"], False)):
+        for argv, warned in ((["--all-procs"], True), ([], False)):
             with self.subTest(argv=argv):
                 buf = io.StringIO()
                 with unittest.mock.patch.object(xpu_top, "_reexec_as_root",
                                                 lambda a: None), \
+                     unittest.mock.patch.object(xpu_top, "build_sampler_from_args",
+                                                lambda a: FakeSampler([])), \
                      self._as_unprivileged(), contextlib.redirect_stderr(buf):
                     self.assertEqual(xpu_top.main(argv), 1)
                 self.assertEqual("degraded" in buf.getvalue(), warned)
@@ -1494,6 +1505,7 @@ class FakeSampler:
         self.watcher = xpu_top.ThresholdWatcher()
         self.interval = 0.01
         self.calls = 0
+        self.cards = {}
 
     def tick(self):
         self.calls += 1
@@ -1744,7 +1756,7 @@ class TestTuiRenderer(unittest.TestCase):
         out = io.StringIO()
         r = xpu_top.TuiRenderer(FakeSampler([self._snap(), self._snap(False, "ENOENT")]),
                                 xpu_top.Style(False, True), 0.01, out=out,
-                                inp=FakeStdin(["q"]), max_frames=2)
+                                inp=FakeStdin([]), max_frames=2)
         r.run()
         self.assertIn("OFFLINE:ENOENT", out.getvalue())
 
@@ -1779,7 +1791,7 @@ class TestTuiRenderer(unittest.TestCase):
         r = xpu_top.TuiRenderer(sampler, xpu_top.Style(False, True), 0.01, out=out,
                                 inp=BlockingStdin(), max_frames=4)
         self.assertEqual(r.run(), 0)
-        self.assertEqual(sampler.calls, 5)          # baseline + one per frame
+        self.assertEqual(sampler.calls, 4)          # the baseline is the first frame
         self.assertGreaterEqual(out.getvalue().count("GPU0"), 4)
 
     def test_quit_key_is_seen_when_it_arrives(self):
@@ -2056,6 +2068,386 @@ class TestInstallSymlink(unittest.TestCase):
         link.symlink_to("/nowhere/xpu-top")
         xpu_top.install_symlink(link)
         self.assertTrue(os.readlink(link).endswith("xpu-top"))
+
+
+class TestReviewFixes(unittest.TestCase):
+    """Regressions for the high and medium priority review findings."""
+
+    def setUp(self):
+        import tempfile, unittest.mock
+        self.mock = unittest.mock
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = pathlib.Path(self._tmp.name)
+
+    def _pci_tree(self, mapping):
+        import shutil
+        drm = self.root / "drm"
+        build_fake_sysfs(drm, cards=tuple(mapping))
+        (drm / "pci").mkdir()
+        for idx, bdf in mapping.items():
+            dev = drm / f"card{idx}" / "device"
+            shutil.move(str(dev), str(drm / "pci" / bdf))
+            dev.symlink_to(drm / "pci" / bdf)
+        return drm
+
+    def _build(self, drm):
+        smi = ("|   0  Arc Pro B70  Off  |\n| x |  1MiB / 32000MiB |\n"
+               "|   1  Arc B580  Off  |\n| x |  1MiB / 12000MiB |\n")
+        runner = lambda cmd, **kw: type("R", (), {"stdout": smi})()
+        args = xpu_top.parse_args(["--sysfs-root", str(drm), "--proc-root", str(self.root / "p"),
+                                   "--pmu-root", str(self.root / "pmu")])
+        with self.mock.patch.object(xpu_top, "shared_smi_runner", lambda: runner):
+            return xpu_top.build_sampler_from_args(args)
+
+    # -- card mapping
+    def test_pmu_follows_display_order_not_sysfs_order(self):
+        s = self._build(self._pci_tree({0: "0000:09:00.0", 1: "0000:05:00.0"}))
+        self.assertEqual({i: p.bdf for i, p in s.pmu.items()}, s.cards)
+
+    def test_numbering_that_starts_at_card1_keeps_everything(self):
+        s = self._build(self._pci_tree({1: "0000:05:00.0"}))
+        gpu = s.tick().gpus[0]
+        self.assertEqual(list(s.pmu), [0])
+        self.assertEqual(gpu.name, "Arc Pro B70")
+        self.assertEqual(gpu.vram_total_bytes, 32000 * 2**20)
+
+    # -- thresholds
+    def _levels(self, w, *values, **kw):
+        return [[e.level for e in w.evaluate(make_snapshot(v, **kw))] for v in values]
+
+    def test_unreadable_sensor_keeps_its_alarm(self):
+        w = xpu_top.ThresholdWatcher()
+        self.assertEqual(self._levels(w, 101.0, None, 101.0), [["crit"], [], []])
+        self.assertEqual(xpu_top.exit_code_for(w), 2)
+
+    def test_emergency_to_just_below_crit_stays_critical(self):
+        w = xpu_top.ThresholdWatcher()
+        self.assertEqual(self._levels(w, 126.0, 98.0, 94.0), [["emergency"], ["crit"], ["recovery"]])
+
+    def test_emergency_boundary_has_hysteresis(self):
+        w = xpu_top.ThresholdWatcher()
+        self.assertEqual(self._levels(w, 126.0, 124.0, 126.0, 119.0),
+                         [["emergency"], [], [], ["crit"]])
+
+    def test_emergency_without_crit_still_alarms(self):
+        w = xpu_top.ThresholdWatcher()
+        e = w.evaluate(make_snapshot(126.0, crit=None))
+        self.assertEqual([(x.level, x.limit) for x in e], [("emergency", 125.0)])
+        self.assertEqual(w.evaluate(make_snapshot(122.0, crit=None)), [])
+        e = w.evaluate(make_snapshot(110.0, crit=None))
+        self.assertEqual([(x.level, x.limit) for x in e], [("recovery", 125.0)])
+
+    # -- exit codes
+    def _hot_sampler(self):
+        build_fake_sysfs(self.root, cards=(0,))
+        (self.root / "card0/device/hwmon/hwmon0/temp2_input").write_text("101000\n")
+        return build_sampler(self.root, cards=(0,))
+
+    def test_interrupting_watch_returns_the_verdict(self):
+        s = self._hot_sampler()
+        r = xpu_top.WatchRenderer(s, xpu_top.Style(False, True),
+                                  xpu_top.EventLog(self.root / "e.log"), out=io.StringIO(),
+                                  interval=0.5)
+        sleeps = []
+        def fake_sleep(sec):
+            sleeps.append((sec, s.ticks))
+            if len(sleeps) == 2:
+                raise KeyboardInterrupt
+        with self.mock.patch.object(xpu_top.time, "sleep", fake_sleep):
+            self.assertEqual(r.run(), 2)
+        self.assertEqual(sleeps[0], (0.5, 1))     # a real interval after the baseline
+
+    def test_sigterm_ends_watch_with_the_verdict(self):
+        import signal, subprocess, time
+        self._hot_sampler()
+        proc = subprocess.Popen(
+            [sys.executable, str(pathlib.Path(__file__).with_name("xpu-top")), "--watch",
+             "--no-all-procs", "--interval", "0.2", "--sysfs-root", str(self.root),
+             "--proc-root", str(self.root / "p"), "--log", str(self.root / "e.log")],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        try:
+            self.assertIn("GPU0", proc.stdout.readline())
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=10), 2)
+        finally:
+            proc.kill()
+            proc.stdout.close()
+
+    def test_bad_flag_exits_one_not_two(self):
+        import contextlib
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            xpu_top.parse_args(["--bogus"])
+        self.assertEqual(cm.exception.code, 1)
+
+    # -- TUI
+    def _tui(self, keys, interval=5.0, **kw):
+        snap = xpu_top.Snapshot(1.0, "w", (sample_gpu(),), (), ())
+        return xpu_top.TuiRenderer(FakeSampler([snap]), xpu_top.Style(False, True), interval,
+                                   out=io.StringIO(), inp=FakeStdin(keys), max_frames=10, **kw)
+
+    def test_keys_redraw_without_resampling(self):
+        r = self._tui(["s", "T", "q"])
+        r.run()
+        self.assertEqual(r.frames, 3)
+        self.assertEqual(r.sampler.calls, 1)
+
+    def test_w_switches_to_watch_mode(self):
+        import contextlib
+        s = self._hot_sampler()
+        s.interval = 0.2
+        seen = {}
+        class Tui:
+            def __init__(self, *a, **kw):
+                self.to_watch, self.state = True, xpu_top.TuiState(0.4)
+            def run(self):
+                return 0
+        class Watch:
+            def __init__(self, sampler, style, log, interval=None, **kw):
+                seen["interval"] = interval
+            def run(self):
+                return 7
+        out = io.StringIO()
+        out.isatty = lambda: True
+        with self.mock.patch.object(xpu_top, "build_sampler_from_args", lambda a: s), \
+             self.mock.patch.object(xpu_top, "TuiRenderer", Tui), \
+             self.mock.patch.object(xpu_top, "WatchRenderer", Watch), \
+             self.mock.patch.dict(os.environ, {"TERM": "xterm"}), \
+             contextlib.redirect_stdout(out):
+            self.assertEqual(xpu_top.main(["--no-all-procs"]), 7)
+        self.assertEqual(seen["interval"], 0.4)
+        r = self._tui(["w"])
+        r.run()
+        self.assertTrue(r.to_watch)
+
+    def test_j_saves_a_json_file_and_says_where(self):
+        r = self._tui(["j", "q"], state_dir=xpu_top.StateDir(self.root / "state"))
+        r.run()
+        (dump,) = (self.root / "state").glob("snapshot-*.json")
+        self.assertEqual(json.loads(dump.read_text())["gpus"][0]["index"], 0)
+        self.assertIn("saved ", r.out.getvalue())
+
+    # -- discovery
+    def _procs(self):
+        tc = FakeProcTestCase()
+        tc.proc = self.root / "proc"
+        tc.proc.mkdir()
+        tc.src = xpu_top.FdinfoSource(proc_root=tc.proc)
+        return tc
+
+    def _record_sweeps(self, src):
+        sweeps, real = [], src._rescan
+        src._rescan = lambda p=None, *a: (sweeps.append("full" if p is None else "some"),
+                                          real(p, *a))[1]
+        return sweeps
+
+    def test_new_pid_scans_only_new_pids(self):
+        tc = self._procs()
+        tc.seed()
+        sweeps = self._record_sweeps(tc.src)
+        tc.src.scan(0.0, tc.CARDS, ())
+        tc.add_plain_proc(5000)
+        tc.src.scan(3.0, tc.CARDS, ())
+        self.assertEqual(sweeps, ["full", "some"])
+
+    def test_no_clients_does_not_mean_a_sweep_per_tick(self):
+        tc = self._procs()
+        tc.add_plain_proc(10)
+        done = [tc.src.scan(i * 0.2, tc.CARDS, ()).rescan_performed for i in range(20)]
+        self.assertEqual(done.count(True), 2)     # startup + one periodic rescan
+
+    def test_inherited_client_is_not_counted_twice(self):
+        tc = self._procs()
+        tc.seed()
+        tc.src.scan(0.0, tc.CARDS, ())
+        tc.add_drm_proc(150000, {13: drm_fdinfo()})
+        scan = tc.src.scan(3.0, tc.CARDS, (), full_refresh=True)
+        self.assertEqual(scan.vram_by_card["GPU0"], 30392936 * 1024)
+
+    def test_client_opened_after_process_start_is_found(self):
+        tc = self._procs()
+        tc.seed()
+        tc.src.scan(0.0, tc.CARDS, ())
+        tc.add_plain_proc(150000)
+        tc.src.scan(3.0, tc.CARDS, ())
+        tc.add_drm_proc(150000, {13: drm_fdinfo(client_id="42")})
+        for i in range(10):
+            scan = tc.src.scan(4.0 + i, tc.CARDS, (), full_refresh=True)
+        self.assertIn(150000, [p.pid for p in scan.procs])
+
+    def test_client_survives_closing_its_tracked_fd(self):
+        tc = self._procs()
+        tc.seed()
+        first = tc.src.scan(0.0, tc.CARDS, ())
+        fd = [c.fd for c in first.clients if c.pid == 141102][0]
+        (tc.proc / "141102/fd" / str(fd)).unlink()
+        (tc.proc / "141102/fdinfo" / str(fd)).unlink()
+        for i in range(11):
+            scan = tc.src.scan(1.0 + i, tc.CARDS, (), full_refresh=True)
+        self.assertEqual(scan.vram_by_card["GPU0"], 30392936 * 1024)
+
+    def test_priming_reads_every_client(self):
+        tc = self._procs()
+        for i in range(5):
+            tc.add_drm_proc(100 + i, {3: drm_fdinfo(client_id=str(i), pdev="0000:00:00.0",
+                                                    vram=1000)})
+        build_fake_sysfs(self.root, cards=(0,))
+        s = build_sampler(self.root, cards=(0,))
+        self.assertEqual(s.prime().gpus[0].vram_used_bytes, 5000 * 1024)
+        self.assertTrue(all(p.share_pct is not None for p in s.tick().procs))
+
+    def test_non_utf8_cmdline_does_not_crash(self):
+        tc = self._procs()
+        tc.seed()
+        (tc.proc / "141102/cmdline").write_bytes(b"caf\xe9\0--x\0")
+        scan = tc.src.scan(0.0, tc.CARDS, ())
+        self.assertTrue(any(p.command.startswith("caf") for p in scan.procs))
+
+    # -- state dir
+    def test_state_dir_under_sudo_belongs_to_the_invoking_user(self):
+        user = type("U", (), {"pw_dir": "/home/alice", "pw_uid": 1234, "pw_gid": 1234})()
+        with self.mock.patch.object(os, "geteuid", lambda: 0), \
+             self.mock.patch.dict(os.environ, {"SUDO_UID": "1234"}), \
+             self.mock.patch.object(xpu_top.pwd, "getpwuid", lambda uid: user):
+            state = xpu_top.default_state_dir()
+        self.assertEqual(state, xpu_top.StateDir(pathlib.Path("/home/alice/.local/state/xpu-top"),
+                                                 1234, 1234))
+
+    def test_state_dir_restores_root_after_a_failure(self):
+        calls = []
+        rec = lambda name: (lambda v: calls.append((name, v)))
+        with self.mock.patch.multiple(os, getgroups=lambda: [0], getegid=lambda: 0,
+                                      setgroups=rec("groups"), setegid=rec("gid"),
+                                      seteuid=rec("uid")):
+            with self.assertRaises(OSError), xpu_top.StateDir(self.root, 7, 8).acting():
+                raise OSError("nope")
+        self.assertEqual(calls, [("groups", [8]), ("gid", 8), ("uid", 7),
+                                 ("uid", 0), ("gid", 0), ("groups", [0])])
+
+    # -- driver reload
+    def test_reload_between_ticks_rebuilds_paths(self):
+        build_fake_sysfs(self.root, cards=(0,))
+        src, m = xpu_top.SysfsSource(root=self.root), xpu_top.CardMeters()
+        src.sample(0, m, 1.0)
+        hw = self.root / "card0/device/hwmon"
+        (hw / "hwmon0").rename(hw / "hwmon7")
+        (hw / "hwmon7/temp2_crit").write_text("90000\n")
+        gpu = src.sample(0, m, 2.0)
+        self.assertEqual((gpu.temps[0].celsius, gpu.temps[0].crit), (43.0, 90.0))
+        self.assertIsNone(gpu.watts)              # counters restarted
+        self.assertIn(0, src.reloaded)
+
+    def test_reload_that_swaps_card_numbers_is_followed(self):
+        drm = self._pci_tree({0: "0000:05:00.0", 1: "0000:09:00.0"})
+        (drm / "pci/0000:09:00.0/hwmon/hwmon1/temp2_input").write_text("70000\n")
+        s = self._build(drm)
+        reopened = []
+        for i in s.pmu:
+            s.pmu[i].reopen = lambda i=i: reopened.append(i)
+        s.tick()
+        (drm / "card0").rename(drm / "tmp")
+        (drm / "card1").rename(drm / "card0")
+        (drm / "tmp").rename(drm / "card1")
+        gpus = s.tick().gpus
+        self.assertEqual([(g.bdf, g.temps[0].celsius) for g in gpus],
+                         [("0000:05:00.0", 43.0), ("0000:09:00.0", 70.0)])
+        self.assertEqual(reopened, [0, 1])
+
+    def test_card_number_taken_by_another_device_reads_offline(self):
+        import shutil
+        drm = self._pci_tree({0: "0000:05:00.0"})
+        s = self._build(drm)
+        s.tick()
+        shutil.move(str(drm / "pci/0000:05:00.0"), str(drm / "pci/0000:09:00.0"))
+        (drm / "pci/0000:09:00.0/hwmon/hwmon0").rename(drm / "pci/0000:09:00.0/hwmon/hwmon5")
+        (drm / "card0/device").unlink()
+        (drm / "card0/device").symlink_to(drm / "pci/0000:09:00.0")
+        for _ in range(2):
+            gpu = s.tick().gpus[0]
+            self.assertFalse(gpu.online)
+            self.assertEqual(gpu.bdf, "0000:05:00.0")
+
+
+class TestTracedPmu(unittest.TestCase):
+    """Engine events are opened only while sampling, so the GPU can idle."""
+
+    FORMAT = ("\tfield:__data_loc char[] dev;\toffset:0;\tsize:4;\tsigned:0;\n"
+              "\tfield:__data_loc char[] name;\toffset:4;\tsize:4;\tsigned:0;\n"
+              "\tfield:u64 active;\toffset:8;\tsize:8;\tsigned:0;\n"
+              "\tfield:u64 total;\toffset:16;\tsize:8;\tsigned:0;\n"
+              "\tfield:u64 quanta;\toffset:24;\tsize:8;\tsigned:0;\n")
+
+    def setUp(self):
+        import tempfile, unittest.mock
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = pathlib.Path(self._tmp.name)
+        build_fake_pmu(self.root)
+        self.open_fds, self.records = set(), []
+        self.counters = {0: (0, 1000), 1: (0, 1000), 4: (0, 1000)}
+        self.broken = False
+        self.next_fd = 100
+        patch = unittest.mock.patch.object(xpu_top.os, "close", self.open_fds.remove)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _open(self, config, pmu_type, cpu=0):
+        cls = (config >> 20) & 0xFF
+        self.next_fd += 1
+        self.open_fds.add(self.next_fd)
+        if not self.broken:
+            name = {0: "rcs0", 1: "bcs0", 4: "ccs0"}[cls]
+            self.records.append(("0000:05:00.0", name, *self.counters[cls]))
+            self.records.append(("0000:09:00.0", name, 1, 1))     # someone else's read
+        return self.next_fd
+
+    def _trace(self, cpu):
+        test = self
+        class Trace:
+            def start(self): test.records = []
+            def stop(self): return test.records
+            def close(self): pass
+        return Trace()
+
+    def _src(self, trace=None):
+        return xpu_top.PmuSource("0000:05:00.0", root=self.root, opener=self._open,
+                                 trace=trace or self._trace)
+
+    def test_no_event_stays_open_between_samples(self):
+        s = self._src()
+        self.assertTrue(s.available)
+        self.assertFalse(s.holds_awake)
+        s.sample(1.0)
+        self.counters[4] = (250, 2000)
+        pct, _ = s.sample(2.0)
+        self.assertAlmostEqual(pct["ccs"], 25.0)
+        self.assertEqual(self.open_fds, set())
+        s.close()
+
+    def test_missing_tracepoint_falls_back_to_held_events(self):
+        def unavailable(cpu):
+            raise OSError(2, "no tracefs")
+        s = self._src(unavailable)
+        self.assertTrue(s.holds_awake)
+        self.assertEqual(len(self.open_fds), 6)
+
+    def test_silent_tracepoint_falls_back_to_held_events(self):
+        s = self._src()
+        self.broken = True
+        s.sample(1.0)
+        self.assertTrue(s.holds_awake)
+        self.assertEqual(len(self.open_fds), 6)
+
+    def test_trace_record_decoding(self):
+        import struct
+        offsets = xpu_top.ActivityTrace.parse_format(self.FORMAT)
+        dev, name = b"0000:05:00.0\0", b"ccs0\0"
+        raw = (struct.pack("=IIQQQ", 32 | len(dev) << 16, 32 + len(dev) | len(name) << 16,
+                           5, 100, 900) + dev + name)
+        self.assertEqual(xpu_top.ActivityTrace.decode(raw, offsets),
+                         ("0000:05:00.0", "ccs0", 105, 900))
+        with self.assertRaises(OSError):
+            xpu_top.ActivityTrace.parse_format("field:u64 other;\toffset:0;\tsize:8;")
 
 
 if __name__ == "__main__":
